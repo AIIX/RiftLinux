@@ -54,6 +54,10 @@
   riftlinux-setup autostart quit-unused on|off
                                           a SteamVR started by picking the Rift up quits again when it is not put on
                                           within two minutes (on by default); off lets it run on
+  riftlinux-setup autostart driver-check stay|quit
+                                          a SteamVR that Steam's graphics driver check starts (older GE-Proton
+                                          builds do as Steam starts) stays in standby until the Rift is put on
+                                          (stay, the default), or quits again unless the Rift is put on (quit)
   riftlinux-setup controller-alignment status|on|off|forget
                                           a controller whose motion sensor disagrees with its LEDs (turned, or its
                                           accelerometer off) has that learned by itself and corrected; status shows
@@ -257,6 +261,7 @@ SETTINGS_KEYS = {
     ("steamvr", "start_when_put_on"): ("bool", None, None, "true"),
     ("steamvr", "start_on_pick_up"): ("bool", None, None, "not set: as headset.worn_by_motion"),
     ("steamvr", "quit_if_not_put_on"): ("bool", None, None, "true"),
+    ("steamvr", "quit_driver_check_start"): ("bool", None, None, "false"),
     ("steamvr", "close_menu_for_games"): ("bool", None, None, "true"),
     ("steamvr", "standby"): ("choice", None, ("worn", "pick-up"), '"worn"'),
     ("controllers", "sleep_after_min"): ("number", None, 60, "5 (1 to 60; negative: kept awake)"),
@@ -3511,6 +3516,15 @@ def autostart_text(s):
             ("quits again when it is not put on" if quit_unused else "runs on when it is not put on"))
 
 
+def driver_check_text(s):
+    """settings.json steamvr.quit_driver_check_start: what the driver does with a SteamVR that Steam's graphics driver
+    check started through a Proton build whose OpenXR check starts SteamVR (older GE-Proton builds)."""
+    steamvr = s.get("steamvr") if isinstance(s.get("steamvr"), dict) else {}
+    if steamvr.get("quit_driver_check_start") is True and steamvr.get("quit_if_not_put_on", True) is not False:
+        return "quits again unless the Rift is put on or a game starts"
+    return "stays, in standby until the Rift is put on"
+
+
 def cmd_autostart(p, opts):
     """settings.json steamvr.start_when_put_on, start_on_pick_up, quit_if_not_put_on: the driver's watchdog in Steam
     starts SteamVR when the Rift is put on or picked up (it reads them every second); a SteamVR a pick-up started
@@ -3518,8 +3532,10 @@ def cmd_autostart(p, opts):
     s = load_settings(p)
     if opts.mode == "status":
         print(f"SteamVR starts by itself: {autostart_text(s)}")
+        print(f"A SteamVR that Steam's graphics driver check started: {driver_check_text(s)}")
         return 0
-    want = {"trigger": ("put-on", "pick-up", "default"), "quit-unused": ("on", "off")}.get(opts.mode)
+    want = {"trigger": ("put-on", "pick-up", "default"), "quit-unused": ("on", "off"),
+            "driver-check": ("stay", "quit")}.get(opts.mode)
     if want and opts.value not in want:
         print(f"riftlinux-setup autostart {opts.mode} {'|'.join(want)}")
         return 2
@@ -3534,6 +3550,11 @@ def cmd_autostart(p, opts):
             steamvr.pop("quit_if_not_put_on", None)
         else:
             steamvr["quit_if_not_put_on"] = False
+    elif opts.mode == "driver-check":
+        if opts.value == "stay":
+            steamvr.pop("quit_driver_check_start", None)
+        else:
+            steamvr["quit_driver_check_start"] = True
     elif opts.mode == "on":
         steamvr.pop("start_when_put_on", None)
     else:
@@ -3552,6 +3573,9 @@ def cmd_autostart(p, opts):
         if opts.value == "put-on" and (s.get("headset") or {}).get("wear_sensor") is False:
             print("The wear sensor is off (riftlinux-setup wear-sensor on): until it is on, picking the Rift up still "
                   "starts SteamVR.")
+    elif opts.mode == "driver-check":
+        print(f"A SteamVR that Steam's graphics driver check started: {driver_check_text(s)} (from SteamVR's next "
+              "start).")
     elif opts.mode == "quit-unused":
         print("A SteamVR started by picking the Rift up quits again when it is not put on (from SteamVR's next start)."
               if opts.value == "on" else
@@ -4546,7 +4570,7 @@ def main():
     rc = sub.add_parser("record")
     rc.add_argument("mode", choices=["on", "off", "status"])
     au = sub.add_parser("autostart")
-    au.add_argument("mode", choices=["on", "off", "status", "trigger", "quit-unused"])
+    au.add_argument("mode", choices=["on", "off", "status", "trigger", "quit-unused", "driver-check"])
     au.add_argument("value", nargs="?")
     ca = sub.add_parser("controller-alignment")
     ca.add_argument("mode", choices=["status", "on", "off", "forget"])

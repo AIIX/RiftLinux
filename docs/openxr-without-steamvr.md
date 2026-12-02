@@ -59,8 +59,7 @@ The runtime writes its log to `~/.cache/riftlinux/runtime.log`.
 - When you put the headset on, the view is recentred on you. When you take it off, the picture goes black, and after
   a while black the display switches off; on Wayland the desktop then gets the display back, and the runtime takes it
   again when you put the headset on.
-- When the runtime stops, the headset is switched off completely: display, headphones and tracking LEDs (0.1.6
-  pre-release).
+- When the runtime stops, the headset is switched off completely: display, headphones and tracking LEDs.
 - There is no boundary (SteamVR's Chaperone exists only in SteamVR).
 
 ## Example: WayVR, your desktop in VR

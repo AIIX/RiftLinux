@@ -101,9 +101,9 @@ Arch systems for every release. A Steam Deck has not been tried. ARM computers a
 
 ## Does it work with AMD or Intel graphics?
 
-It uses Vulkan and should, but it has been tested on NVIDIA so far (drivers 580 and 615). Reports from AMD and Intel
-users are welcome. Motion smoothing uses NVIDIA's optical flow engine on RTX 30 and newer, and a compute fallback on
-every other GPU.
+AMD: a user runs it on an RX 580 with Mesa's RADV driver. NVIDIA is tested with drivers 580 and 615. Other AMD cards
+and Intel should work (Vulkan) but are not tested yet; reports are welcome. Motion smoothing uses NVIDIA's optical
+flow engine on RTX 30 and newer, and a compute fallback on every other GPU.
 
 ## Can I pair a new Touch controller on Linux?
 
@@ -118,7 +118,7 @@ the controllers, so you can turn all the way around. See [Sensors](sensors.md).
 
 ## Does RiftLinux even out the panels' uneven brightness (mura), as the Oculus software does?
 
-Yes, from the 0.1.6 pre-release: **Panel uniformity** in the Rift tab (or `riftlinux-setup uniformity on`) uses your
+Yes, from RiftLinux 0.1.6: **Panel uniformity** in the Rift tab (or `riftlinux-setup uniformity on`) uses your
 headset's own factory calibration, downloaded from Meta once, without a Meta account. It is off by default
 ([The picture](picture.md#panel-uniformity)).
 

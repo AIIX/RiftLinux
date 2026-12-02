@@ -30,6 +30,7 @@ defaults, and `riftlinux-setup fix` then checks the rest.
 | `riftlinux-setup autostart on\|off\|status` | Steam starts SteamVR when the Rift is put on or picked up (on by default) | At once |
 | `riftlinux-setup autostart trigger put-on\|pick-up\|default` | What starts it: putting the Rift on only, or also picking it up (handled and turned, not a knock); default: picking up too, unless movement is left out (`wear-sensor motion off`) | At once |
 | `riftlinux-setup autostart quit-unused on\|off` | A SteamVR started by picking the Rift up quits again when it is not put on (on by default) | Next start |
+| `riftlinux-setup autostart driver-check stay\|quit` | A SteamVR that Steam's graphics driver check starts (older GE-Proton builds do as Steam starts) stays in standby until the Rift is put on (stay, the default), or quits again unless the Rift is put on (quit) | Next start |
 | `riftlinux-setup controller-tracking current\|0.1.4\|status` | The controllers' tracking as it was up to RiftLinux 0.1.4, if the current one doesn't suit your setup | Next start |
 | `riftlinux-setup controller-coast <ms>\|status` | How long a controller the sensors no longer see keeps moving on its motion sensor before it stays where it is, 150 to 2000 ms (1000 by default, 300 before 0.1.5) | Next start |
 | `riftlinux-setup controller-sleep 3\|5\|7\|off\|status` | Minutes after the headset is taken off before the Touch controllers may go to sleep (5 by default; the settings file takes 1 to 60); off keeps them awake | Next start |
@@ -46,7 +47,7 @@ defaults, and `riftlinux-setup fix` then checks the rest.
 | `riftlinux-setup display-off <seconds>\|never\|default\|status` | How long after the headset is taken off its display goes black (5 s by default, at least 1 s) | Next start |
 | `riftlinux-setup not-worn black [<minutes>\|never]\|off\|default\|status` | A headset taken off: its display kept on showing black, switched off after a while black (10 minutes by default, at least 1), or switched off at once | Next start |
 | `riftlinux-setup direct-mode on\|off\|status` | SteamVR's frames through RiftLinux's compositor (Auto-HDR, motion smoothing) or SteamVR's own | Next start |
-| `riftlinux-setup uniformity on\|off\|status` | Panel uniformity (0.1.6 pre-release): both panels evened out with your headset's own factory calibration, downloaded from Meta the first time ([The picture](picture.md#panel-uniformity)); off by default | At once |
+| `riftlinux-setup uniformity on\|off\|status` | Panel uniformity: both panels evened out with your headset's own factory calibration, downloaded from Meta the first time ([The picture](picture.md#panel-uniformity)); off by default | At once |
 | `riftlinux-setup uniformity strength\|near-black <0-100>\|default\|status` | How much of panel uniformity is applied (100 % by default), and how much on the darkest greys (60 %) | At once |
 | `riftlinux-setup uniformity download\|build\|import <file>` | The factory measurement fetched again, the calibration built from it again, or one from a Windows install imported | At once |
 | `riftlinux-setup fix last-known` | A settings file that cannot be read: kept aside, and the last good one put back | Next start |
@@ -93,6 +94,14 @@ riftlinux-setup autostart quit-unused off
 ```
 
 Steam watches for this from its start until it quits.
+
+Some Proton builds (GE-Proton before 11-13) start SteamVR as Steam starts, through Steam's graphics driver check. That
+SteamVR stays in standby until you put the headset on, and starting SteamVR from your library uses it. To have it quit
+again instead when the headset is not put on:
+
+```
+riftlinux-setup autostart driver-check quit
+```
 
 Turn it off if you use RiftLinux's own runtime without SteamVR, or prefer to start SteamVR yourself:
 
@@ -220,7 +229,7 @@ longer. `riftlinux-setup wear-sensor on` turns it back on.
 ## When the headset is taken off
 
 When SteamVR or RiftLinux's runtime quits, the headset is switched off completely (display, headphones and tracking
-LEDs; from the 0.1.6 pre-release). While it runs:
+LEDs). While it runs:
 
 5 seconds after the headset is taken off its display goes black, and the moment it is on your head again the picture
 is back. The display stays switched on, showing pure black: an OLED panel gives no light then, and nothing is lit that
@@ -265,6 +274,7 @@ the file has its default.
     "start_when_put_on": true,
     "start_on_pick_up": true,
     "quit_if_not_put_on": true,
+    "quit_driver_check_start": false,
     "close_menu_for_games": true,
     "standby": "worn"
   },
@@ -298,6 +308,7 @@ the file has its default.
 | `steamvr.start_when_put_on` | `true` | Steam starts SteamVR when the Rift is put on or picked up |
 | `steamvr.start_on_pick_up` | as `headset.worn_by_motion` (`true`) | `false`: only putting the Rift on starts it (with the wear sensor on); not set: picking up counts unless movement is left out of wearing |
 | `steamvr.quit_if_not_put_on` | `true` | A SteamVR that Steam started by itself (the Rift picked up, or SteamVR started again after its compositor stopped) quits again when the headset is not worn within two minutes and no game starts |
+| `steamvr.quit_driver_check_start` | `false` | `true`: a SteamVR that Steam's graphics driver check started (older GE-Proton builds) quits again unless the Rift is put on or a game starts; `false`: it stays, in standby until the Rift is put on |
 | `steamvr.close_menu_for_games` | `true` | Steam's menu, opened as a game starts, closes once the game shows; `false` keeps it |
 | `steamvr.standby` | `"worn"` | SteamVR's standby ends when the headset is worn; `"pick-up"`: also when it moves, by SteamVR's own rule |
 | `controllers.sleep_after_min` | `5` | Minutes (1 to 60) after the headset is taken off before the controllers may sleep; negative: kept awake while SteamVR runs |
@@ -313,7 +324,7 @@ the file has its default.
 | `headset.black_then_off_min` | `10` | With `"black"`: minutes black before the display switches off; negative: never |
 | `headset.ipd_mm` | not set (the slider) | The distance between your eyes set by hand, 50 to 80 mm, for a headset whose IPD slider is not read; `0` or not set follows the slider (`riftlinux-setup ipd`) |
 | `display.direct_mode` | `true` | SteamVR's frames through RiftLinux's compositor; `false`: SteamVR's own (`riftlinux-setup direct-mode`) |
-| `uniformity.enabled` | `false` | Panel uniformity (0.1.6 pre-release): both panels evened out with the headset's own factory calibration (`riftlinux-setup uniformity`, the Rift tab) |
+| `uniformity.enabled` | `false` | Panel uniformity: both panels evened out with the headset's own factory calibration (`riftlinux-setup uniformity`, the Rift tab) |
 | `uniformity.strength`, `uniformity.near_black` | `100`, `60` | How much of it is applied, and how much on the darkest greys, in % |
 | `display.backdrop_blur` | `true` | RiftLinux's own runtime: frosted glass for the layers an application asks it for; `false`: those layers without it (`riftlinux-setup backdrop-blur`) |
 | `display.lsfg_vk` | `false` | lsfg-vk (Lossless Scaling's frame generation) kept out of SteamVR's server and RiftLinux's own runtime; `true`: allowed there as before (`riftlinux-setup lsfg-vk`) |

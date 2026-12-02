@@ -58,9 +58,6 @@ struct comp_vulkan_arguments
 	//! Should we look for a queue with no graphics, only compute.
 	bool only_compute_queue;
 
-	//! Enable the SteamVR colour handoff workaround when the selected driver is RADV.
-	bool steamvr_color_handoff;
-
 	//! Should we try to enable timeline semaphores if available
 	bool timeline_semaphore;
 
@@ -75,6 +72,10 @@ struct comp_vulkan_arguments
 
 	//! Vulkan physical device index for clients to use, -1 for auto.
 	int client_gpu_index;
+
+	//! Enable the SteamVR colour handoff workaround when the selected driver is RADV. Last, so initialisers that
+	//! list the fields in order (tests_comp_client_vulkan) need no change.
+	bool steamvr_color_handoff;
 };
 
 /*!

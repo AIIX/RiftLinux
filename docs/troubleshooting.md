@@ -108,8 +108,9 @@ start SteamVR yourself: `riftlinux-setup autostart off` ([Settings](settings.md#
 
 **SteamVR starts every time Steam starts, with nobody wearing the headset.**
 As it starts, Steam runs a graphics driver check through a Proton build; with some builds (seen with GE-Proton) that
-check's OpenXR test starts SteamVR. The driver quits that SteamVR again when the headset is not put on; `riftlinux-setup
-check` says whether it happens and through which Proton.
+check's OpenXR test starts SteamVR (GE-Proton 11-13 and later no longer do). That SteamVR stays in standby until you put
+the headset on, and a start from Steam's library uses it; `riftlinux-setup check` says whether it happens and through
+which Proton. `riftlinux-setup autostart driver-check quit` has it quit again instead when the headset is not put on.
 
 **SteamVR keeps starting with "headset not found" while no headset is plugged in.**
 The same driver check, through GE-Proton ([#8](https://github.com/AIIX/RiftLinux/issues/8)). Steam runs it through
@@ -117,7 +118,8 @@ every GE-Proton build you have installed, not only through Steam's default compa
 (seen with 11-6 and 11-7) the check does not finish, and it starts SteamVR again and again until Steam gives up on it;
 with no headset plugged in, SteamVR shows its "headset not found" message each time. Move the GE-Proton builds out of
 Steam's `compatibilitytools.d` folder (in your Steam folder, for example `~/.steam/debian-installation`) and restart
-Steam, or keep the headset plugged in: RiftLinux then quits that SteamVR again.
+Steam, or update GE-Proton (11-13 and later no longer start SteamVR from that check). With the headset plugged in,
+that SteamVR stays in standby until you put the headset on.
 
 **SteamVR Home does not open any more after SteamVR quit.**
 A SteamVR Home left running after SteamVR quit (seen on KDE after starting Steam with `-pipewire`) keeps every new
@@ -175,7 +177,7 @@ for GNOME 51). Switch HDR off and on in *Settings*, *Displays*. KDE Plasma keeps
 They need direct mode: `riftlinux-setup direct-mode status`, and `on` to switch it on (from SteamVR's next start).
 
 **A faint pattern or uneven patches in dark grey scenes.**
-That is the panel itself: every CV1 panel is a little uneven. From the 0.1.6 pre-release, switch on **Panel uniformity**
+That is the panel itself: every CV1 panel is a little uneven. Switch on **Panel uniformity**
 in the Rift tab or with `riftlinux-setup uniformity on` ([The picture](picture.md#panel-uniformity)).
 
 **Panel uniformity is on, but the picture looks the same.**

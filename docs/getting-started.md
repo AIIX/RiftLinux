@@ -14,8 +14,9 @@ to connect it, how to install the driver, and what happens the first time you pu
 - **An Oculus Rift CV1** with its **Oculus Touch controllers** and **two Constellation sensors**, or three for room
   scale. Only the CV1 is supported: not the Rift S, the DK1 or DK2, or a Quest.
 - **A 64-bit Intel or AMD computer** (x86-64) running Linux. The packages refuse to install on ARM.
-- **A graphics card with a Vulkan driver and an HDMI port.** Tested on NVIDIA (drivers 580 and 615). AMD and Intel
-  graphics should work (Vulkan) but have not been tested yet; reports are welcome.
+- **A graphics card with a Vulkan driver and an HDMI port.** Tested on NVIDIA (drivers 580 and 615), and by a user
+  on AMD (an RX 580 with Mesa's RADV driver). Other AMD cards and Intel should work (Vulkan) but have not been tested
+  yet; reports are welcome.
 - **Steam and SteamVR** (SteamVR 2.17 or newer), from your distribution, Valve, Flatpak or Snap. SteamVR is not needed
   for [OpenXR applications without SteamVR](openxr-without-steamvr.md).
 - **Any desktop:** X11 or Wayland. Tested on GNOME (X11 and Wayland) and KDE Plasma (Wayland).

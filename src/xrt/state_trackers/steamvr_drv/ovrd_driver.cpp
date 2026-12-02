@@ -2920,10 +2920,11 @@ headset_start_check(bool worn, int64_t now_ns)
  * SteamVR started by Steam's graphics driver check (d3ddriverquery) run through Proton: as Steam starts, it runs the
  * check through a Proton build (seen with GE-Proton), whose OpenXR check starts SteamVR outside Steam, for nobody;
  * Steam ends the check, and the SteamVR it started, about a minute later. When the process connecting is that check
- * and the driver started moments before without the watchdog's note (not by the headset), SteamVR quits again as a
- * headset start not put on does, after 15 s, unless the headset is put on or a game starts; quit_if_not_put_on false
- * lets it run on. Called for each process that connects, and by proton_probe_scan for one that connected before the
- * driver was loaded (the check that starts SteamVR is its first client).
+ * and the driver started moments before without the watchdog's note (not by the headset), that SteamVR stays, in
+ * standby until the headset is put on; settings.json steamvr.quit_driver_check_start true quits it again as a headset
+ * start not put on does, after 15 s, unless the headset is put on or a game starts. Called for each process that
+ * connects, and by proton_probe_scan for one that connected before the driver was loaded (the check that starts
+ * SteamVR is its first client).
  */
 static void
 proton_probe_connected(uint32_t pid)
@@ -2974,13 +2975,21 @@ proton_probe_connected(uint32_t pid)
 	}
 	g_headset_start.by_probe = true;
 	g_headset_start.what = "Steam's graphics driver check run through " + proton;
+	ovrd_log("Steam's graphics driver check: process %u\n", pid);
+	/*
+	 * By default that SteamVR stays, in standby until the headset is put on, as SteamVR does for any headset: a start
+	 * from Steam's library at the same moment joins this SteamVR (its monitor starts with the same arguments either
+	 * way), and quitting it then quit the user's SteamVR too. settings.json "steamvr": {"quit_driver_check_start":
+	 * true} quits it as before (and only while quit_if_not_put_on is not false).
+	 */
 	cJSON *settings = riftlinux_settings_load();
-	const bool quit = !cJSON_IsFalse(
-	    cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(settings, "steamvr"), "quit_if_not_put_on"));
+	const cJSON *steamvr = cJSON_GetObjectItemCaseSensitive(settings, "steamvr");
+	const bool quit = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(steamvr, "quit_driver_check_start")) &&
+	                  !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(steamvr, "quit_if_not_put_on"));
 	cJSON_Delete(settings);
 	if (!quit) {
-		ovrd_log("SteamVR started by %s (its OpenXR check starts SteamVR), not by the headset: it runs on "
-		         "(settings.json steamvr.quit_if_not_put_on)\n",
+		ovrd_log("SteamVR started by %s (its OpenXR check starts SteamVR), not by the headset: it stays, in standby "
+		         "until the headset is put on (settings.json steamvr.quit_driver_check_start)\n",
 		         g_headset_start.what.c_str());
 		return;
 	}
@@ -2988,7 +2997,6 @@ proton_probe_connected(uint32_t pid)
 	g_headset_start.worn_s = 0;
 	g_headset_start.since_ns = os_monotonic_get_ns();
 	g_headset_start.limit_ns = 15LL * U_TIME_1S_IN_NS;
-	ovrd_log("Steam's graphics driver check: process %u\n", pid);
 	ovrd_log("SteamVR started by %s (its OpenXR check starts SteamVR), not by the headset: it quits again unless the "
 	         "headset is put on or a game starts\n",
 	         g_headset_start.what.c_str());

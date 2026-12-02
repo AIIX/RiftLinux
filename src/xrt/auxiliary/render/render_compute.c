@@ -949,6 +949,46 @@ render_compute_auto_hdr_params(struct render_compute *render, float out_params[4
 	                     out_params);
 }
 
+/*!
+ * Which peak an HDR layer's highlights are mapped to, in the log: when its source changes, or a metadata peak moves by
+ * more than a tenth, at most once a second per layer slot (a measured peak, which moves all the time, only when the
+ * source changes). What an HDR report needs to show: whether a player's scene metadata (HDR10+, Dolby Vision) is in use.
+ */
+enum hdr_peak_from
+{
+	HDR_PEAK_NONE,
+	HDR_PEAK_SCENE,
+	HDR_PEAK_MEASURED,
+	HDR_PEAK_STATIC,
+	HDR_PEAK_DEFAULT,
+};
+
+static void
+log_hdr_peak(int slot, enum hdr_peak_from from, float peak_nits)
+{
+	static enum hdr_peak_from last_from[RENDER_HDR_STATS_SLOTS + 1];
+	static float last_peak[RENDER_HDR_STATS_SLOTS + 1];
+	static int64_t last_ns[RENDER_HDR_STATS_SLOTS + 1];
+	const int i = slot >= 0 && slot < RENDER_HDR_STATS_SLOTS ? slot : RENDER_HDR_STATS_SLOTS;
+	const bool moved = from != HDR_PEAK_MEASURED && fabsf(peak_nits - last_peak[i]) > 0.1f * last_peak[i];
+	const int64_t now_ns = os_monotonic_get_ns();
+	if ((from == last_from[i] && !moved) || now_ns - last_ns[i] < U_TIME_1S_IN_NS) {
+		return;
+	}
+	static const char *const names[] = {
+	    [HDR_PEAK_NONE] = "",
+	    [HDR_PEAK_SCENE] = "the scene's metadata (HDR10+ or Dolby Vision)",
+	    [HDR_PEAK_MEASURED] = "measuring the content",
+	    [HDR_PEAK_STATIC] = "the content's MaxCLL or mastering peak",
+	    [HDR_PEAK_DEFAULT] = "the default (no metadata, not measured)",
+	};
+	// Warning level, as the panel uniformity lines: the default log level (XRT_LOG) shows warnings and up.
+	U_LOG_W("HDR layer (slot %d): highlights mapped to a %.0f-nit peak, from %s", slot, peak_nits, names[from]);
+	last_from[i] = from;
+	last_peak[i] = peak_nits;
+	last_ns[i] = now_ns;
+}
+
 void
 render_compute_hdr_layer(struct render_compute *render,
                          const struct xrt_layer_hdr_data *hdr,
@@ -980,16 +1020,22 @@ render_compute_hdr_layer(struct render_compute *render,
 	                                                           : 0.0f;
 	const float scene_peak = s.hdr_metadata ? hdr->scene_max_nits : 0.0f;
 	float peak_nits = 1000.0f;
+	enum hdr_peak_from peak_from = HDR_PEAK_DEFAULT;
 	if (scene_peak > 0.0f) {
 		peak_nits = scene_peak;
+		peak_from = HDR_PEAK_SCENE;
 	} else if (measured > 0.0f) {
 		peak_nits = measured * white_nits;
-		if (static_peak > 0.0f) {
-			peak_nits = fminf(peak_nits, static_peak);
+		peak_from = HDR_PEAK_MEASURED;
+		if (static_peak > 0.0f && static_peak < peak_nits) {
+			peak_nits = static_peak;
+			peak_from = HDR_PEAK_STATIC;
 		}
 	} else if (static_peak > 0.0f) {
 		peak_nits = static_peak;
+		peak_from = HDR_PEAK_STATIC;
 	}
+	log_hdr_peak(slot, peak_from, peak_nits);
 	out_source[0] = (float)hdr->transfer;
 	out_source[1] = hdr->primaries == XRT_LAYER_PRIMARIES_BT2020 ? 1.0f : 0.0f;
 	out_source[2] = white_nits;

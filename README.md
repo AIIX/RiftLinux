@@ -36,7 +36,7 @@ in SteamVR, motion smoothing, Auto-HDR, and tracking measured against the Oculus
 <https://aiix.github.io/RiftLinux/>): [Getting started](docs/getting-started.md), [FAQ](docs/faq.md),
 [Troubleshooting](docs/troubleshooting.md).
 
-## Project status (20 November 2026, release 0.1.5, pre-release 0.1.6)
+## Project status (1 December 2026, release 0.1.7)
 
 Used daily on the maintainer's machine, which runs two systems: Ubuntu 25.04 (GNOME 48, X11 and Wayland) and CachyOS
 (KDE Plasma 6.8, Wayland), with an NVIDIA GPU (drivers 580 and 615), SteamVR 2.17 and 2.18 and two or three sensors. Every
@@ -59,17 +59,18 @@ them yourself (see [Build](#build)).
 | Stability | ✅ Done | SteamVR closed and started again when its compositor stops; a SteamVR shutdown that hangs ended by itself; unattended stress runs of ten sessions with games: every start and quit clean, no graphics errors |
 | Native OpenXR (without SteamVR) | ✅ Done | RiftLinux's own runtime: app menu entry, right-click *Run with the Rift*, `riftlinux-run`; the Rift tab in the headset, with *Close the application* ([guide](docs/openxr-without-steamvr.md)) |
 | Picture: Auto-HDR, HDR games, true resolution | ✅ Done | In direct mode (the default); every part has its own switch |
-| Supersampling | ✅ Pre-release 0.1.6 | A render scale above 100 % filtered down to the panel over each pixel's whole area: text and fine lines stay steady, in SteamVR and in RiftLinux's own runtime |
-| Panel uniformity | ✅ Pre-release 0.1.6 | Both panels evened out with the headset's own factory calibration, downloaded once; a switch in the Rift tab, off by default |
+| Supersampling | ✅ Done | A render scale above 100 % filtered down to the panel over each pixel's whole area: text and fine lines stay steady, in SteamVR and in RiftLinux's own runtime |
+| Panel uniformity | ✅ Done | Both panels evened out with the headset's own factory calibration, downloaded once; a switch in the Rift tab, off by default |
 | HDR video with its metadata | ✅ Driver side done | A player hands its HDR10 / HDR10+ / Dolby Vision values over; no player does so yet |
 | Motion smoothing (ASW-style) | ✅ Done | As Oculus' ASW 1.0. ASW 2.0 also corrects sideways head movement with the game's depth image, for games that send one; not here yet (SteamVR Home sends none; other games to be measured) |
 | One-package install, nothing to set up | ✅ Done | `.deb`, Arch package, `.rpm` and a tarball; registers itself for every user; a welcome in the headset |
 | Downloads | ✅ Done | Packages for every release on the Releases page; on Arch also in the AUR (`riftlinux-bin`) |
 | X11 and Wayland | ✅ Done | GNOME 48 on X11 and Wayland, KDE Plasma 6.8 on Wayland |
 | NVIDIA | ✅ Done | Drivers 580 and 615; on Wayland with a VRR monitor the picture can tear (NVIDIA's bug): one setting cures it ([Wayland](#wayland)) |
-| AMD and Intel graphics | ❓ Not tested | Expected to work (Vulkan) |
+| AMD graphics | ✅ Tested by a user | An RX 580 with Mesa's RADV driver, in direct mode; other AMD cards not tested yet |
+| Intel graphics | ❓ Not tested | Expected to work (Vulkan) |
 | Pairing controllers without Windows | ✅ Done | `riftlinux-setup pair`, with SteamVR closed: the same steps as the Oculus software (compared on USB); tested with both Touch controllers and the Oculus Remote |
-| Desktop in VR | ✅ Rift Home | [Rift Home](https://github.com/AIIX/RiftHome) 0.1.0, a VR desktop made for RiftLinux: your Linux apps around you as windows, used with the Touch controllers (needs RiftLinux 0.1.5 or later). SteamVR's Desktop tab stays empty on Linux; WayVR works as an overlay |
+| Desktop in VR | ✅ Rift Home | [Rift Home](https://github.com/AIIX/RiftHome) 0.1.2, a VR desktop made for RiftLinux: your Linux apps around you as windows, used with the Touch controllers (needs RiftLinux 0.1.5 or later). SteamVR's Desktop tab stays empty on Linux; WayVR works as an overlay |
 
 ## Highlights
 
@@ -87,12 +88,12 @@ them yourself (see [Build](#build)).
 - **Motion smoothing (ASW-style).** When a game cannot hold 90 frames a second it is held at 45 or 30 and the missing
   frames are made from its motion: NVIDIA optical flow on RTX 30 and newer, a compute fallback on other GPUs.
 - **Auto-HDR, HDR games and HDR video.** Inverse tone mapping for the CV1's OLED over the whole picture (deeper darks,
-  brighter highlights, richer colour); games that render in HDR keep their highlights instead of clipping them;
-  HDR10, HDR10+ and Dolby Vision mapped by their metadata. Not available on Windows.
+  brighter highlights, richer colour); games that hand over HDR (floating-point) images keep their highlights
+  instead of clipping them; HDR10, HDR10+ and Dolby Vision mapped by their metadata. Not available on Windows.
 - **The CV1's true resolution, a sharper picture.** Games render at the CV1's 1:1 size (as Oculus' pixel density
   1.0); the game's image is resampled once to the panel instead of twice. Supersampled pictures (render scale above
-  100 %) are filtered down over each pixel's whole area, so text and fine lines stay steady (0.1.6 pre-release).
-- **Even panels (0.1.6 pre-release).** Both panels evened out with your headset's own factory calibration, as the
+  100 %) are filtered down over each pixel's whole area, so text and fine lines stay steady.
+- **Even panels.** Both panels evened out with your headset's own factory calibration, as the
   Oculus software does on Windows: RiftLinux downloads the headset's factory measurement once and builds the
   calibration from it. A switch in the Rift tab, off by default.
 - **The Oculus button menu.** A "Rift" tab in SteamVR's dashboard: headphone volume, microphone, floor and height,
@@ -100,7 +101,7 @@ them yourself (see [Build](#build)).
   display settings and performance numbers. Hold the button to recentre.
 - **Comfort and care.** The picture black when the headset is taken off and the display switched off after a while
   (OLED burn-in), back at once when worn; the whole headset (display, headphones, LEDs) switched off when SteamVR or
-  RiftLinux's own runtime quits (0.1.6 pre-release); SteamVR's standby only while the headset is not worn; sound
+  RiftLinux's own runtime quits; SteamVR's standby only while the headset is not worn; sound
   switched to the Rift's headphones and its microphone made the default input, both put back after; real-time
   priority for tracking and display.
 - **Open and measured.** Sessions recorded and replayed through the tracker, scored against the Oculus runtime;
@@ -127,7 +128,7 @@ them yourself (see [Build](#build)).
 | Sensors | Oculus Constellation sensors: two, or three for room scale | Tested with two and with three |
 | Controllers | Oculus Touch (left, right), Oculus Remote | Paired with the headset (as they come, or with `riftlinux-setup pair`) |
 | Computer | x86-64 (64-bit Intel or AMD), Linux | The packages are built for x86-64 only; on ARM computers they refuse to install |
-| GPU | Vulkan with direct display | Tested: NVIDIA, drivers 580 and 615. AMD and Intel should work but are not tested yet; reports welcome. Motion smoothing's hardware flow needs NVIDIA RTX 30 or newer; other GPUs use the compute fallback |
+| GPU | Vulkan with direct display | Tested: NVIDIA, drivers 580 and 615; AMD: an RX 580 with Mesa's RADV driver (tested by a user). Other AMD cards and Intel should work but are not tested yet; reports welcome. Motion smoothing's hardware flow needs NVIDIA RTX 30 or newer; other GPUs use the compute fallback |
 | Linux | Any distribution that runs Steam | Packages for Debian / Ubuntu (`.deb`), Arch / CachyOS (`pacman`, also the AUR's `riftlinux-bin`), Fedora (`.rpm`) and a tarball for the rest; tested on Ubuntu 25.04 and CachyOS, installed and removed cleanly on Arch, Fedora and Ubuntu in containers. Steam from the distribution, Valve, Flatpak or Snap |
 | Desktop | X11 and Wayland | Tested: GNOME 48 on X11 and Wayland, KDE Plasma 6.8 on Wayland. On Wayland the headset is leased from the desktop (GNOME, KDE Plasma, wlroots-based) |
 | VR software | SteamVR (Linux) 2.17 and newer; OpenXR | Native OpenXR apps through Monado's service without SteamVR |
@@ -187,7 +188,7 @@ ArchWiki, vronlinux.org, read in October 2026.
 | Headset taken off | The picture dark, the display kept on (the Oculus app running) | The picture black, the display kept on; switched off after a while black (10 minutes, a setting) | ✅ same |
 | SteamVR's standby | Ends when the headset is picked up (the Oculus runtime's own idle mode) | Ends when the headset is put on; picking it up as on Windows is a setting (`riftlinux-setup standby pick-up`) | ✅ same, by choice |
 | Display brightness, persistence | ✅ | ✅ the same values (read from USB captures) | ✅ same |
-| Panel uniformity | The headset's factory calibration, always on | The same factory calibration, built by RiftLinux from the headset's measurement (0.1.6 pre-release); a switch (Rift tab, `riftlinux-setup uniformity`) | ✅ same |
+| Panel uniformity | The headset's factory calibration, always on | The same factory calibration, built by RiftLinux from the headset's measurement; a switch (Rift tab, `riftlinux-setup uniformity`) | ✅ same |
 | Compositor priority | High | Real-time for the Rift's threads through RealtimeKit (no system change) | ✅ same |
 | Picture | SDR | Auto-HDR, HDR games and video, dithering | ➕ more on Linux |
 | Desktop in VR | Dash desktop (Oculus software) | SteamVR's Desktop tab is empty on Linux (Valve's); WayVR as an overlay (SDR) | ⚠️ through WayVR |
@@ -268,7 +269,7 @@ work.
   OpenXR; supersampling is SteamVR's or `display.render_scale`. Above 100 % the lens pass and the layer renderer
   filter each pixel's whole footprint (Lanczos) instead of taking one bilinear sample, so text and fine lines stay
   steady.
-- Panel uniformity (0.1.6 pre-release; a switch, off by default): both panels evened out with the headset's own
+- Panel uniformity (a switch, off by default): both panels evened out with the headset's own
   factory calibration, as on Windows. RiftLinux downloads the headset's factory measurement once and builds the
   calibration itself (or imports one from Windows); applied in the lens pass, switched live.
 - Wayland: the headset leased from the desktop (GNOME, KDE Plasma); given back when its display switches off (not
@@ -296,10 +297,10 @@ work.
 - Stability: SteamVR closed and started again when its compositor stops showing frames; a shutdown that waits for
   good on a process that already ended is ended, together with SteamVR's monitor, so Steam can start it again; the
   headset's display switched off when nothing runs it, and the whole headset (display, headphones, LEDs) when SteamVR
-  quits (0.1.6 pre-release); frames handed over after SteamVR's own work, so its compositor never waits on them.
+  quits; frames handed over after SteamVR's own work, so its compositor never waits on them.
 - Data from the headset, the sensors and the controllers checked before it is used (lengths, sizes, counts and
   indices from USB), so a faulty or malicious device cannot make the driver write outside its memory; the driver and
-  the runtime built with stack protection, checked memory functions and full RELRO (0.1.6 pre-release).
+  the runtime built with stack protection, checked memory functions and full RELRO.
 - SteamVR's standby follows the wear sensor (SteamVR's own rule, which also wakes on movement, is a setting).
 - Games added to Steam as a Windows program start from SteamVR Home's library, through Steam.
 - Steam's menu closed once a game shows; SteamVR's menu shown in front of you once the room is placed; the Touch
@@ -481,7 +482,7 @@ richer colour (in OKLab, skin tones spared), HDR games by the brightness they re
 metadata. Strength in the Rift tab.
 
 **Does RiftLinux even out the panels' uneven brightness (mura), as the Oculus software does?**
-Yes, from the 0.1.6 pre-release: *Panel uniformity* in the Rift tab (or `riftlinux-setup uniformity on`) uses your
+Yes, from RiftLinux 0.1.6: *Panel uniformity* in the Rift tab (or `riftlinux-setup uniformity on`) uses your
 headset's own factory calibration, downloaded from Meta once, without a Meta account. It is off by default.
 
 **Does it work on Wayland, KDE Plasma, GNOME, Fedora, Arch, SteamOS?**
@@ -491,7 +492,8 @@ with KDE Plasma on Wayland (see [Wayland](#wayland) for older NVIDIA drivers wit
 not been tried.
 
 **Does it work with AMD or Intel graphics?**
-It uses Vulkan and is expected to; it has been tested on NVIDIA so far. Motion smoothing uses NVIDIA's optical flow on
+AMD: a user runs it on an RX 580 with Mesa's RADV driver. Other AMD cards and Intel should work (Vulkan) but are not
+tested yet; NVIDIA is tested with drivers 580 and 615. Motion smoothing uses NVIDIA's optical flow on
 RTX 30 and newer and a compute fallback (as good on recorded games) everywhere else.
 
 **Is the Rift S, DK2 or Quest supported?**
@@ -625,6 +627,7 @@ lists both. A file that cannot be read is left as it is and the last good one (`
 | `steamvr.start_when_put_on` | `true` | ⚡ Steam starts SteamVR when the Rift is put on or picked up (the driver's watchdog, which Steam runs while SteamVR does not); `riftlinux-setup autostart on\|off` |
 | `steamvr.start_on_pick_up` | as `headset.worn_by_motion` (`true`) | ⚡ `false`: only putting the Rift on starts SteamVR, not picking it up (handled and turned; with the wear sensor on); not set: picking up counts unless movement is left out; `riftlinux-setup autostart trigger put-on\|pick-up\|default` |
 | `steamvr.quit_if_not_put_on` | `true` | A SteamVR that Steam started by itself (the headset picked up, or SteamVR started again after its compositor stopped) quits again when the headset is not worn within two minutes and no game starts; `riftlinux-setup autostart quit-unused on\|off` |
+| `steamvr.quit_driver_check_start` | `false` | `true`: a SteamVR that Steam's graphics driver check started (older GE-Proton builds start it as Steam starts) quits again unless the headset is put on or a game starts; `false`: it stays, in standby until the headset is put on; `riftlinux-setup autostart driver-check stay\|quit` |
 | `steamvr.close_menu_for_games` | `true` | Steam's menu, which Steam opens as a game starts, closes once the game shows (one opened with the menu button while the game runs stays); `false` keeps it; `riftlinux-setup game-menu close\|keep` |
 | `steamvr.standby` | `"worn"` | SteamVR's standby ends when the headset is worn (moving it where it lies does not wake SteamVR); `"pick-up"`: also when it moves, by SteamVR's own rule, as on Windows (the picture still waits until it is worn); `riftlinux-setup standby worn\|pick-up` |
 | `controllers.sleep_after_min` | `5` | Minutes (1 to 60) after the headset is taken off before the Touch controllers may go to sleep (a button wakes them); negative: kept awake while SteamVR runs; `riftlinux-setup controller-sleep 3\|5\|7\|off` |
@@ -657,7 +660,7 @@ lists both. A file that cannot be read is left as it is and the last good one (`
 | `display.direct_mode_guard_ms` | `3.0` | 🧪 Milliseconds after SteamVR presents a frame before Monado's compositor may read it, for images without GPU fences |
 | `display.direct_mode_present_split` | `true` | 🧪 SteamVR's Present returns at once and the frame is handed over after it, as OpenVR intends; `false`: Present hands the frame over itself |
 | `display.render_scale` | `100` | 🧪 Render size asked of games, in % of the CV1's 1:1 size (pixels), before SteamVR's own supersampling; with direct mode on or off; Rift tab slider 50-200 % (from SteamVR's next start) |
-| `display.supersample_filter` | `true` | 🧪⚡ (0.1.6 pre-release) Above 100 % render scale, the picture filtered down to the panel over each pixel's whole footprint (Lanczos, the lens pass and the layer renderer): steady text and fine lines; `false` only to compare |
+| `display.supersample_filter` | `true` | 🧪⚡ Above 100 % render scale, the picture filtered down to the panel over each pixel's whole footprint (Lanczos, the lens pass and the layer renderer): steady text and fine lines; `false` only to compare |
 | `display.motion_smoothing` | `false` | 🧪⚡ Motion smoothing (in-between frames when a game is late; holds the game at 45 or 30); set from the Rift tab |
 | `display.motion_pick` | `true` | 🧪 Motion smoothing picks the best motion per pixel at moving edges (`false`: the motion grid's cells as they are) |
 | `display.motion_flow` | `1` | 🧪 Motion smoothing's motion: `1` NVIDIA's optical flow engine where the GPU has one (RTX 30 and newer), `0` always the compute fallback (block matching) |
@@ -675,7 +678,7 @@ lists both. A file that cannot be read is left as it is and the last good one (`
 | `display.hdr_bright`, `display.hdr_white_bright` | `false`, `0.94` | 🧪⚡ HDR Bright: HDR content's white placed at this lightness instead of 0.88 (about sRGB 235 instead of 215), everything below it brighter, highlights with less room; set from the Rift tab |
 | `display.backdrop_blur` | `true` | Own runtime: frosted glass (what is behind a layer blurred) for the layers an application asks it for with `XR_MNDX_composition_layer_backdrop_blur`; `false`: those layers without it; nothing else is touched (`riftlinux-setup backdrop-blur`) |
 | `display.lsfg_vk` | `false` | lsfg-vk (Lossless Scaling's frame generation for Linux), when installed, kept out of SteamVR's server, its helper and RiftLinux's own runtime, where it crashed SteamVR as the display started; `true`: allowed there as before; games keep it either way (`riftlinux-setup lsfg-vk`) |
-| `uniformity.enabled`, `uniformity.strength`, `uniformity.near_black` | `false`, `100`, `60` | 🧪⚡ Panel uniformity (0.1.6 pre-release): both panels evened out with the headset's own factory calibration (the Rift tab or `riftlinux-setup uniformity`, which downloads it the first time); how much of it in %, and how much on the darkest greys in % |
+| `uniformity.enabled`, `uniformity.strength`, `uniformity.near_black` | `false`, `100`, `60` | 🧪⚡ Panel uniformity: both panels evened out with the headset's own factory calibration (the Rift tab or `riftlinux-setup uniformity`, which downloads it the first time); how much of it in %, and how much on the darkest greys in % |
 | `display.hdr_test` | off | 🧪 An HDR10 test chart in front of you: `"static"`, `"none"` or `"scene"` metadata |
 | `display.direct_mode_max_layers` | `16` | 🧪 At most this many of SteamVR's layers a frame (for finding a layer that misbehaves) |
 | `display.direct_mode_format_compositor`, `display.direct_mode_format_app` | sRGB | 🧪 `"unorm"`: SteamVR's compositor's or the application's images read as UNORM instead of sRGB (for comparing) |
@@ -708,19 +711,23 @@ apps around you as windows, used with the Touch controllers.
 - Steam and Proton games as windows, with a game mode that turns the Touch controllers into a gamepad.
 - Three HDR rooms, recline for bed or sofa, and Wi-Fi, Bluetooth, sound and controller settings inside the headset.
 
-Rift Home 0.1.0 needs RiftLinux 0.1.5 or later. Start it as its own session from the login screen, or from your app
+Rift Home 0.1.2 needs RiftLinux 0.1.5 or later. Start it as its own session from the login screen, or from your app
 menu with SteamVR closed.
 
 ## Known issues
 
+- **VR games do not start under Proton's Wayland mode** (`PROTON_ENABLE_WAYLAND=1` in a game's launch options), with
+  any headset: Proton's Wayland driver does not yet turn on the Vulkan extensions SteamVR games need, and the game
+  stops as it sets up its graphics. Leave that option out for VR games; they run in Proton's default mode.
 - **A VR game started from Steam while SteamVR is not running opens on the monitor:** Steam on Linux does not start
   SteamVR for it, and Proton turns VR off for a game started without SteamVR. Put the headset on first (SteamVR then
   starts), or start SteamVR from Steam, then the game.
 - **With GE-Proton installed and the headset unplugged, SteamVR can start over and over as Steam starts**, with its
   "headset not found" message ([#8](https://github.com/AIIX/RiftLinux/issues/8)): Steam runs its graphics driver check
   through every GE-Proton build installed, and through GE-Proton the check does not finish and keeps starting SteamVR
-  until Steam gives up on it. Moving the GE-Proton builds out of Steam's `compatibilitytools.d` folder stops it; with
-  the headset plugged in, RiftLinux quits that SteamVR again.
+  until Steam gives up on it. GE-Proton 11-13 and later no longer start SteamVR from that check, so updating
+  GE-Proton (or moving older builds out of Steam's `compatibilitytools.d` folder) stops it; with the headset plugged
+  in, that SteamVR stays in standby until the headset is put on, and a start from Steam's library uses it.
 - **SteamVR's compositor sometimes does not start at the first try** (a freeze in SteamVR's own start): SteamVR tries
   again and SteamVR Home appears later than usual. RiftLinux ends the copy of SteamVR's server the failed try leaves
   behind once SteamVR quits, so the next start is not blocked.

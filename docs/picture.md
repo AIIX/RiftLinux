@@ -59,8 +59,7 @@ is not in RiftLinux yet.
 
 Every CV1 panel is a little uneven: some areas are a shade brighter or tinted, which shows most in dark grey scenes as
 a faint pattern. Each headset was measured at the factory, and Meta keeps that measurement for every CV1. **Panel
-uniformity** evens out both panels with your headset's own measurement, as the Oculus software does on Windows. It
-comes with the 0.1.6 pre-release.
+uniformity** evens out both panels with your headset's own measurement, as the Oculus software does on Windows.
 
 - Switch it on in the Rift tab (*Settings*, *Picture*, **Panel uniformity**) or with `riftlinux-setup uniformity on`.
   It is off by default, and switching applies at once.
@@ -79,8 +78,8 @@ It needs RiftLinux's compositor: direct mode in SteamVR, and always in RiftLinux
 - Games are asked for the CV1's own 1:1 size at the lens centre (1332x1586 a view, Oculus' pixel density 1.0).
   SteamVR's supersampling setting works on top, and the Rift tab's **Render scale** (50-200 %, from SteamVR's next
   start) sets it for RiftLinux.
-- Above 100 %, RiftLinux's compositor filters the larger picture down to the panel over each pixel's whole area (0.1.6
-  pre-release, Lanczos), for games and for windows and panels that apps hand it as layers: text and fine lines stay
+- Above 100 %, RiftLinux's compositor filters the larger picture down to the panel over each pixel's whole area
+  (Lanczos), for games and for windows and panels that apps hand it as layers: text and fine lines stay
   steady instead of shimmering, and the extra detail shows.
 - The **fast path** (on) reads the game's image straight in the lens correction: one resampling instead of two, a
   sharper picture. It switches off by itself when overlays such as the dashboard are shown.
@@ -95,4 +94,4 @@ It needs RiftLinux's compositor: direct mode in SteamVR, and always in RiftLinux
   picture is back at once when you put it on. The light on the front is white while the display is on, orange while
   it is off. [Settings](settings.md#when-the-headset-is-taken-off) has the choices.
 - When SteamVR or RiftLinux's runtime quits, the headset is switched off completely: display, headphones and tracking
-  LEDs (0.1.6 pre-release).
+  LEDs.

@@ -472,10 +472,30 @@ struct rl_sync_merge_data
 };
 #define RL_SYNC_IOC_MERGE _IOWR('>', 3, struct rl_sync_merge_data)
 
-//! The writers' fences of @p dmabuf_fd as a sync file, -1 if it gives none (not a dma-buf); errno says why.
+//! Whether @p fd is a dma-buf (its /proc link reads "/dmabuf:..." or, on older kernels, "anon_inode:dmabuf").
+bool
+is_dmabuf(int fd)
+{
+	char path[64];
+	char target[64];
+	(void)snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+	const ssize_t n = readlink(path, target, sizeof(target) - 1);
+	if (n <= 0) {
+		return false;
+	}
+	target[n] = '\0';
+	return strncmp(target, "/dmabuf:", 8) == 0 || strncmp(target, "anon_inode:dmabuf", 17) == 0;
+}
+
+//! The writers' fences of @p dmabuf_fd as a sync file, -1 if it gives none; errno says why (ENOTTY: not a dma-buf,
+//! such as NVIDIA's own memory handles, which are not asked: their driver logs an unknown ioctl in the kernel log).
 int
 export_read_fence(int dmabuf_fd)
 {
+	if (!is_dmabuf(dmabuf_fd)) {
+		errno = ENOTTY;
+		return -1;
+	}
 	struct rl_dma_buf_export_sync_file info = {RL_DMA_BUF_SYNC_READ, -1};
 	if (ioctl(dmabuf_fd, RL_DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &info) != 0) {
 		return -1;
@@ -913,7 +933,7 @@ OvrdDirectMode::Present(vr::SharedTextureHandle_t syncTexture)
 					         "before it reads a frame\n");
 				} else {
 					ovrd_log("Direct mode: SteamVR's images carry no GPU fences here (%s)\n",
-					         err != 0 ? strerror(err) : "merging failed");
+					         err == ENOTTY ? "not dma-bufs" : err != 0 ? strerror(err) : "merging failed");
 				}
 				ovrd_log("Direct mode: a frame goes to Monado %.1f ms after SteamVR presented it at the earliest "
 				         "(display.direct_mode_guard_ms)\n",
