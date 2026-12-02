@@ -10,7 +10,8 @@ Key facts:
 
 - Supported hardware: Oculus Rift CV1 only (not the Rift S, DK1, DK2 or Quest); Oculus Touch controllers; two
   Constellation sensors, or three for room scale (tested; the headband's rear LEDs tracked); x86-64 Linux; Vulkan
-  graphics (tested on NVIDIA; AMD and Intel expected to work, not yet tested).
+  graphics (tested on NVIDIA; AMD tested by a user on an RX 580 with Mesa's RADV driver; other AMD cards and Intel
+  expected to work, not yet tested).
 - Install: download the package from https://github.com/AIIX/RiftLinux/releases (.deb for Debian/Ubuntu/Mint/Pop!_OS,
   pacman package for Arch/CachyOS/EndeavourOS/Manjaro, also in the AUR as riftlinux-bin, .rpm for Fedora, tarball for
   others), install it, restart Steam once, plug in the Rift and put it on: SteamVR starts (with Steam running). The
@@ -29,12 +30,14 @@ Key facts:
   or right-click "Run with the Rift" (KDE) / "Open With, RiftLinux Runtime" (GNOME).
 - Picture: CV1 lens distortion, true 1:1 render size, Auto-HDR, HDR games and video, motion smoothing like Oculus'
   ASW 1.0 (direct mode, the default in SteamVR), panel uniformity from the headset's own factory calibration (a
-  switch) and steady text when supersampling (both from the 0.1.6 pre-release).
-- Versions (November 2026): 0.1.5 is the current release. 0.1.6 is a pre-release for testing: panel uniformity
-  from the headset's own factory calibration (a switch), steady text and fine lines when supersampling, the whole
-  headset (display, headphones, tracking LEDs) switched off when SteamVR or the runtime quits, data from the
-  headset, sensors and controllers checked before use, the driver and runtime built with stack protection, checked
-  memory functions and full RELRO, and the licence texts in the packages. The AUR package riftlinux-bin has 0.1.6.
+  switch) and steady text when supersampling.
+- Versions (December 2026): 0.1.7 is the current release: panel uniformity from the headset's own factory
+  calibration (a switch), the headset's picture in direct mode on AMD graphics with Mesa's RADV driver, steady text
+  and fine lines when supersampling, the whole headset (display, headphones, tracking LEDs) switched off when SteamVR
+  or the runtime quits, a SteamVR started by Steam's graphics driver check (older GE-Proton builds) kept in standby
+  until the headset is put on, data from the headset, sensors and controllers checked before use, the driver and
+  runtime built with stack protection, checked memory functions and full RELRO, and the licence texts in the
+  packages. The AUR package riftlinux-bin has 0.1.7.
 - Desktops: X11 and Wayland (GNOME and KDE Plasma tested; on Wayland the headset is leased from the desktop).
 - Help: `riftlinux-setup check` diagnoses an installation; `riftlinux-setup repair` fixes SteamVR's safe-mode block and
   similar; `riftlinux-setup fix` puts the tested configuration in place in one go (SteamVR as the OpenXR and OpenVR
@@ -66,6 +69,5 @@ Website (the user guide): https://aiix.github.io/RiftLinux/
 ## Optional
 
 - [Packaging](https://github.com/AIIX/RiftLinux/blob/main/doc/riftlinux/PACKAGING.md): for distribution packagers
-- [Release notes 0.1.5](https://github.com/AIIX/RiftLinux/blob/main/doc/riftlinux/releases/0.1.5.md)
-- [Release notes 0.1.6, pre-release](https://github.com/AIIX/RiftLinux/blob/main/doc/riftlinux/releases/0.1.6.md)
+- [Release notes 0.1.7](https://github.com/AIIX/RiftLinux/blob/main/doc/riftlinux/releases/0.1.7.md)
 - [Contributing](https://github.com/AIIX/RiftLinux/blob/main/CONTRIBUTING.md)
