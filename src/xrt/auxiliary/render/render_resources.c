@@ -1056,8 +1056,8 @@ render_resources_init(struct render_resources *r,
 	    .pNext = NULL,
 	    .flags = 0, // Reserved.
 	    .queryType = VK_QUERY_TYPE_TIMESTAMP,
-	    .queryCount = 2,         // Start & end
-	    .pipelineStatistics = 0, // Not used.
+	    .queryCount = RENDER_TIMESTAMP_COUNT, // Start & end, and the layer pass's (RiftLinux)
+	    .pipelineStatistics = 0,              // Not used.
 	};
 
 	vk->vkCreateQueryPool( //
@@ -1221,6 +1221,33 @@ render_resources_get_timestamps(struct render_resources *r, uint64_t *out_gpu_st
 	*out_gpu_start_ns = gpu_start_ns;
 	*out_gpu_end_ns = gpu_end_ns;
 
+	return true;
+}
+
+bool
+render_resources_get_layer_pass_duration(struct render_resources *r, uint64_t *out_gpu_duration_ns)
+{
+	const uint32_t both = (1u << RENDER_TIMESTAMP_LAYERS_START) | (1u << RENDER_TIMESTAMP_LAYERS_END);
+	if ((r->timestamps_written & both) != both) {
+		return false;
+	}
+
+	struct vk_bundle *vk = r->vk;
+	uint64_t timestamps[2] = {0};
+	VkResult ret = vk->vkGetQueryPoolResults( //
+	    vk->device,                           // device
+	    r->query_pool,                        // queryPool
+	    RENDER_TIMESTAMP_LAYERS_START,        // firstQuery
+	    2,                                    // queryCount
+	    sizeof(timestamps),                   // dataSize
+	    timestamps,                           // pData
+	    sizeof(uint64_t),                     // stride
+	    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+	if (ret != VK_SUCCESS || timestamps[1] < timestamps[0]) {
+		return false;
+	}
+
+	*out_gpu_duration_ns = (uint64_t)((double)(timestamps[1] - timestamps[0]) * vk->features.timestamp_period);
 	return true;
 }
 

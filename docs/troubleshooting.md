@@ -2,7 +2,7 @@
 SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
 SPDX-License-Identifier: CC-BY-4.0
 -->
-<!-- description: Fix Oculus Rift CV1 problems on Linux: SteamVR safe mode, a dark headset, Wayland tearing on NVIDIA, sensors, controllers, sound, logs. -->
+<!-- description: Fix Oculus Rift CV1 problems on Linux: SteamVR safe mode, games without SteamVR, Rift Home, a dark headset, Wayland tearing on NVIDIA, sensors, controllers, sound, logs. -->
 
 # Troubleshooting the Oculus Rift CV1 on Linux
 
@@ -64,7 +64,7 @@ desktop. **"RealtimeKit is not installed"**: install your distribution's `rtkit`
 Steam waits for you to unlock the desktop before it starts SteamVR (Steam's own behaviour); unlock and it goes on.
 
 **The Steam client crashes when a flat (non-VR) game opens while SteamVR runs.**
-A Valve bug in SteamVR for Linux, not the driver ([SteamVR for Linux #963](https://github.com/ValveSoftware/SteamVR-for-Linux/issues/963): the same crash, reported for the Desktop tab). Keep VR games in VR.
+A Valve bug in SteamVR for Linux ([SteamVR for Linux #963](https://github.com/ValveSoftware/SteamVR-for-Linux/issues/963): the same crash, reported for the Desktop tab). Play flat games in [Rift Home](https://github.com/AIIX/RiftHome): it shows Steam and Proton games as windows, without SteamVR.
 
 **SteamVR's compositor crashes as SteamVR quits.**
 After the session has ended, and harmless: SteamVR's own exit code. Nothing is lost.
@@ -103,8 +103,8 @@ off` counts the wear sensor alone ([Settings](settings.md#the-wear-sensor-face-s
 Steam starts SteamVR when the Rift is put on or picked up (handled and turned, not knocked); picked up only to put it
 away, SteamVR quits again by itself when the headset is not put on within two minutes. To have only putting it on
 start SteamVR: `riftlinux-setup autostart trigger put-on` (with `riftlinux-setup wear-sensor motion off` that is the
-default). If you use RiftLinux's own runtime without SteamVR, or
-start SteamVR yourself: `riftlinux-setup autostart off` ([Settings](settings.md#steamvr-starting-when-you-put-the-headset-on)).
+default). To have Rift Home start instead: `riftlinux-setup autostart target rift-home`. If you start SteamVR yourself:
+`riftlinux-setup autostart off` ([Settings](settings.md#steamvr-starting-when-you-put-the-headset-on)).
 
 **SteamVR starts every time Steam starts, with nobody wearing the headset.**
 As it starts, Steam runs a graphics driver check through a Proton build; with some builds (seen with GE-Proton) that
@@ -129,20 +129,22 @@ how to end it.
 **A game started from Steam runs on the monitor instead of in the headset.**
 SteamVR was not running when the game started. Put the headset on first (SteamVR then starts by itself), or start
 SteamVR from Steam, then the game. `riftlinux-setup autostart status` says whether SteamVR starts when you put the
-headset on.
+headset on. Or run the game on RiftLinux's own runtime, without SteamVR: set its launch options (Steam, the game's
+*Properties*, *Launch Options*) to `riftlinux-run --xrizer %command%` ([Without SteamVR](openxr-without-steamvr.md)).
 If SteamVR was running, another runtime takes the game: `riftlinux-setup check` names it, and
 `riftlinux-setup fix` puts SteamVR back.
 
 **Beat Saber (or another OpenXR game under Proton) says OpenXR is not installed or not set up.**
 The game was started while SteamVR was not running: Proton then turns OpenXR off for that game (its own safeguard,
 since SteamVR's OpenXR start would hang), with any headset. Quit the game, put the headset on (SteamVR then starts by
-itself), and start the game again. If SteamVR was running, `riftlinux-setup check` names what else takes OpenXR games
+itself), and start the game again, or start it with `riftlinux-run --xrizer %command%` in its launch options, on
+RiftLinux's own runtime. If SteamVR was running, `riftlinux-setup check` names what else takes OpenXR games
 away, and `riftlinux-setup fix` puts SteamVR back.
 
 **A game added to Steam yourself ("Add a Non-Steam Game", run with Proton) does not start from SteamVR's library.**
 Steam gives SteamVR the game's Windows program to start, which Linux cannot run; SteamVR gives up and starts Home
 again. RiftLinux then asks Steam to start the game as Steam's own Play button does (with Proton), so it starts a
-moment later. With 0.1.2 and earlier, start it from Steam's library (or *View Details*, *Play* in SteamVR) instead.
+moment later.
 
 ## The picture
 
@@ -153,9 +155,24 @@ off (the light orange) to protect the OLED. Put it on: the picture comes back at
 **The picture goes dark, or SteamVR pauses, while you wear the headset.**
 The wear sensor between the lenses does not see your face: a face shield, a thicker face pad or a covered sensor
 window. RiftLinux then counts the headset as worn once it has moved and turned as a head does for 20 seconds, so the
-picture comes back after that; `riftlinux-setup wear-sensor motion high` makes it 8 seconds. Better: see what the
+picture comes back after that; `riftlinux-setup wear-sensor motion high` makes it 8 seconds. While it is worn that way,
+a sensor that still reads your face, only lower, is learned: its own levels are saved for this headset, and from the
+next start the picture stays on at once (`riftlinux-setup wear-sensor learn status` shows them). Otherwise see what the
 sensor reads with `riftlinux-setup wear-sensor test`, then set its levels to fit, or turn it off:
 [Settings](settings.md#the-wear-sensor-face-shields-pads-and-glasses).
+
+**The picture stutters while a browser or video app runs in Rift Home, or Flatpak VR apps don't start, after an NVIDIA update.**
+Flatpak apps get the NVIDIA driver's own part from a Flatpak extension that has to match the installed NVIDIA driver
+exactly. After an NVIDIA update without the matching one, they draw on the processor instead of the graphics card,
+slowly, and every frame they show has to be copied to the graphics card, which takes time from the headset's picture.
+`riftlinux-setup check` says which one is missing and gives the command, for example
+`flatpak install --user flathub org.freedesktop.Platform.GL.nvidia-620-85-02 org.freedesktop.Platform.GL32.nvidia-620-85-02`
+(the numbers are your driver's version; without `--user` for apps in the system installation). Then restart the apps.
+
+**The IPD notice keeps showing, or the IPD changes, without anyone touching the slider.**
+An older slider jitters or drifts. RiftLinux learns your slider's own jitter and follows only a real move of it; a slow
+drift is taken over quietly. If it still changes, set your IPD by hand in the Rift tab's IPD row or with
+`riftlinux-setup ipd <mm>`: the slider is then not followed at all.
 
 **The IPD always shows 57.5 mm, wherever the IPD slider is.**
 The headset's slider sensor doesn't report: the lenses move, but the number doesn't (the Oculus software on Windows
@@ -189,9 +206,9 @@ In SteamVR it also needs direct mode.
 ## Tracking
 
 **Measuring the sensors takes long, or the notice stays.**
-Measuring needs views of the headset from different directions: face the sensors and slowly turn your head left and
-right, then up and down, with the headset in view of both sensors. If the notice says *Measuring the sensors didn't
-work*, it tries again by itself. See [Sensors](sensors.md).
+Measuring needs the headset in view of both sensors: face them and hold still for a few seconds (turning your head
+slowly works too). If the notice says *Measuring the sensors didn't work*, it tries again by itself. See
+[Sensors](sensors.md).
 
 **Tracking jumps or is off after moving the sensors.**
 A moved sensor is placed again by itself. If tracking still seems off, measure again: Rift tab, *Display & status*,
@@ -215,6 +232,10 @@ At 3 m and more, the sensors often see only three or four of a controller's LEDs
 a little from one frame to the next. Make sure nothing stands between the sensors and where you play: in testing, a
 laptop screen in front of one sensor made it clearly worse. If you can, play a little closer to the sensors.
 
+**Tracking differs from 0.1.7.** 0.1.8 uses the blob detector V2 by default. `riftlinux-setup detector status` shows
+which one is in use; `riftlinux-setup detector original` runs 0.1.7's detector from the next start. Please tell us
+how V2 tracks on your setup, with a recording (`riftlinux-setup record on`, then `riftlinux-setup report`).
+
 **Sensors behind me do not track the headset.** The headband's rear LEDs are measured on your headset the first time
 the front of it is tracked while you turn; turn slowly a full circle once, facing the front sensors part of the time.
 If you changed the strap a lot, the measurement is checked again by itself.
@@ -234,6 +255,10 @@ output and microphone back as it ends; or choose them in your desktop's sound se
 **"The RiftLinux runtime did not start: ..."** The message gives the reason. The most common: *SteamVR is running and
 holds the headset*: close SteamVR first.
 
+**Rift Home closed when SteamVR started.** Starting SteamVR yourself while Rift Home (or another application on
+RiftLinux's own runtime) is open switches the headset over to SteamVR: the runtime and its application close. Putting
+the headset on does not do that; only starting SteamVR from Steam does.
+
 **An application is stuck or has no way to quit.** Rift tab, *Settings*, **Close the application**.
 
 **The runtime keeps running after the application.** `riftlinux-runtime --stop`, or right-click **RiftLinux
@@ -243,20 +268,22 @@ Runtime** in the app menu, **Stop RiftLinux Runtime**.
 NVIDIA's 615 driver keeps a little memory each time a program sends work to the graphics card, and never gives it
 back ([NVIDIA's forum](https://forums.developer.nvidia.com/t/615-78-08-glfencesync-leaks-host-memory-never-freed/385726)).
 Every OpenGL and Vulkan program is affected, and you notice it in programs that run for hours, like a VR desktop or
-your desktop's own compositor. Until NVIDIA fixes it, the workaround from that thread is to set `__GL_4718a5=0` in the
-environment of those programs. It's an undocumented driver setting that NVIDIA hasn't confirmed.
+your desktop's own compositor. The workaround from that thread: set `__GL_4718a5=0` (a driver setting) in the
+environment of those programs.
 
 ## Logs and reporting a problem
 
 - RiftLinux's own runtime: `~/.cache/riftlinux/runtime.log`.
 - The driver in SteamVR: SteamVR's logs folder inside your Steam folder (`~/.local/share/Steam/logs` or
-  `~/.steam/debian-installation/logs`): `vrserver.txt`, and `vrstartup-linux.txt` for the driver's own messages
-  (tracking, the display, a settings file it cannot read; lines starting `monado:` or `RiftLinux:`).
+  `~/.steam/debian-installation/logs`): `vrserver.txt` (the driver's lines start with `monado`, the tracker's reasons
+  with `monado info:` or `monado warning:`), and `vrstartup-linux.txt`.
 - Registration with SteamVR: `~/.cache/riftlinux/register.log`.
 
-To report a problem, open an issue as described in [CONTRIBUTING.md](../CONTRIBUTING.md) with what you did, what you
-saw, the output of `riftlinux-setup check`, and the log of that session.
+To report a problem, run `riftlinux-setup report` after the session that showed it and attach the file it writes
+(`~/riftlinux-report-<time>.txt`: your system, the check, the USB devices and the driver's log; it holds your headset's
+serial numbers, nothing else private). Open an issue as described in [CONTRIBUTING.md](../CONTRIBUTING.md) with what
+you did and what you saw.
 
-For a tracking problem, record a session: run `riftlinux-setup record on`, start SteamVR and do what shows the
-problem, then attach the recording from `~/.cache/riftlinux` and SteamVR's startup log
-(`~/.steam/steam/logs/vrstartup-linux.txt`). Turn it off afterwards with `riftlinux-setup record off`.
+For a tracking problem, record a session: run `riftlinux-setup record on`, start SteamVR or Rift Home and do what
+shows the problem, then attach the recording from `~/.cache/riftlinux` and the file `riftlinux-setup report` writes.
+Turn it off afterwards with `riftlinux-setup record off`.

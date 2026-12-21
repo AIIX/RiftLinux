@@ -225,12 +225,6 @@ if(XRT_FEATURE_DEBUG_GUI)
 		target_link_libraries(
 			aux_util_debug_gui PRIVATE st_gui_base xrt-external-imgui-sdl2
 			)
-
-		if(XRT_BUILD_DRIVER_QWERTY)
-			target_link_libraries(
-				aux_util_debug_gui PRIVATE drv_qwerty drv_qwerty_includes
-				)
-		endif()
 	endif()
 endif()
 

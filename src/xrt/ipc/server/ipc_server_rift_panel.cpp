@@ -40,6 +40,7 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <dirent.h>
 
 // The notices' panels are PNG files (made for SteamVR's overlays): read here, PNG only.
 #define STB_IMAGE_IMPLEMENTATION
@@ -228,14 +229,17 @@ struct rl_panel
 
 	/*!
 	 * "Close the application": the application asked to quit (OpenXR's EXITING), ended (SIGTERM, then SIGKILL) if it
-	 * is still connected 3 s and 6 s later. Its client slot and process.
+	 * is still connected, or its process still runs, 3 s and 6 s later. Its client slot and process, and the process's
+	 * start time (so that a process number taken over by another program is never signalled).
 	 */
 	struct
 	{
 		int index = -1;
 		pid_t pid = 0;
+		unsigned long long start_ticks = 0;
 		double since = 0.0;
 		int stage = 0;
+		bool left_logged = false;
 	} closing;
 
 	//! The Performance card: the game's committed frames (the busiest application's), counted once a second.
@@ -864,6 +868,40 @@ app_to_close_locked(struct rl_panel *p)
 	return -1;
 }
 
+/*!
+ * When @p pid started (clock ticks since boot, /proc/<pid>/stat field 22): 0 once it has ended (a zombie included) or
+ * when it cannot be read.
+ */
+unsigned long long
+process_start_ticks(pid_t pid)
+{
+	if (pid <= 1) {
+		return 0;
+	}
+	char path[64];
+	snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+	FILE *f = fopen(path, "r");
+	if (f == nullptr) {
+		return 0;
+	}
+	char buf[1024];
+	const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = '\0';
+	// The program's name (field 2) may hold spaces and parentheses: the fields after it start past the last ')'.
+	const char *c = strrchr(buf, ')');
+	if (c == nullptr || c[1] != ' ' || c[2] == 'Z' || c[2] == 'X') {
+		return 0;
+	}
+	int field = 2;
+	for (c = c + 1; *c != '\0'; c++) {
+		if (*c == ' ' && ++field == 22) {
+			return strtoull(c + 1, nullptr, 10);
+		}
+	}
+	return 0;
+}
+
 //! "Close the application": asked to quit as OpenXR has it (its session goes to EXITING).
 void
 close_app(struct rl_panel *p, double t)
@@ -890,8 +928,10 @@ close_app(struct rl_panel *p, double t)
 	}
 	p->closing.index = index;
 	p->closing.pid = pid;
+	p->closing.start_ticks = process_start_ticks(pid);
 	p->closing.since = t;
 	p->closing.stage = 1;
+	p->closing.left_logged = false;
 	U_LOG_W("Rift panel: closing the application (pid %d): asked to quit%s", (int)pid,
 	        xs != nullptr ? "" : " (no session: ended next)");
 	// Out of the way, so the application is seen quitting (the loop closes it: a request left set would open it again).
@@ -911,13 +951,23 @@ close_tick(struct rl_panel *p, double t)
 	os_mutex_unlock(&p->s->global_state.lock);
 	const double since = t - p->closing.since;
 	const pid_t pid = p->closing.pid;
-	if (!still) {
+	/*
+	 * Gone once its process has ended too: a game under Proton left the runtime at once (its session ended) and went on
+	 * running, still in Steam, until it was stopped there.
+	 */
+	const bool alive = p->closing.start_ticks != 0 && process_start_ticks(pid) == p->closing.start_ticks;
+	if (!still && !alive) {
 		U_LOG_W("Rift panel: the application quit (%.1f s)", since);
 		p->closing.stage = 0;
 		return;
 	}
-	// Never this process, nor one it can't be.
-	const bool killable = pid > 1 && pid != getpid();
+	if (!still && !p->closing.left_logged) {
+		p->closing.left_logged = true;
+		U_LOG_W("Rift panel: the application (pid %d) left the runtime (%.1f s), its process still runs", (int)pid,
+		        since);
+	}
+	// Never this process, nor one it can't be; once disconnected, only the very process that was asked to quit.
+	const bool killable = pid > 1 && pid != getpid() && (alive || (still && p->closing.start_ticks == 0));
 	if (p->closing.stage == 1 && since >= 3.0) {
 		p->closing.stage = 2;
 		if (killable && kill(pid, SIGTERM) == 0) {
@@ -1157,6 +1207,41 @@ show(struct rl_panel *p, bool visible)
  *
  */
 
+//! Steam runs for this user (its watchdog starts SteamVR when the headset is put on).
+static bool
+steam_running()
+{
+	DIR *proc = opendir("/proc");
+	if (proc == nullptr) {
+		return false;
+	}
+	const uid_t uid = getuid();
+	bool found = false;
+	struct dirent *entry;
+	while (!found && (entry = readdir(proc)) != nullptr) {
+		if (entry->d_name[0] < '0' || entry->d_name[0] > '9') {
+			continue;
+		}
+		const std::string dir = std::string("/proc/") + entry->d_name;
+		struct stat st;
+		if (stat(dir.c_str(), &st) != 0 || st.st_uid != uid) {
+			continue;
+		}
+		FILE *f = fopen((dir + "/comm").c_str(), "r");
+		if (f == nullptr) {
+			continue;
+		}
+		char comm[32] = "";
+		if (fgets(comm, sizeof(comm), f) != nullptr) {
+			comm[strcspn(comm, "\n")] = '\0';
+			found = strcmp(comm, "steam") == 0;
+		}
+		fclose(f);
+	}
+	closedir(proc);
+	return found;
+}
+
 //! The tracker's notices (any thread): queued for this thread, as the SteamVR driver's switches let them through.
 void
 notice_sink(void *ptr, enum u_notice_kind kind, const char *key, int number)
@@ -1170,6 +1255,22 @@ notice_sink(void *ptr, enum u_notice_kind kind, const char *key, int number)
 		p->ipd_tenths.store(number);
 		p->ipd_changed.store(true);
 		return;
+	}
+	// The headset put on while this runtime holds it: said only when SteamVR would have started on it (its
+	// autostart on, Steam running for the watchdog), and once a run.
+	if (strcmp(key, "steamvr-not-started") == 0) {
+		static std::atomic<bool> said{false};
+		cJSON *settings = rl::settings::load();
+		// SteamVR the start target (not "app": then putting the headset on starts Rift Home, this runtime's
+		// own).
+		const cJSON *target = rl::settings::item(settings, "steamvr", "start_target");
+		const bool autostart = rl::settings::boolean(settings, "steamvr", "start_when_put_on", true) &&
+		                       !(cJSON_IsString(target) && strcmp(target->valuestring, "app") == 0);
+		cJSON_Delete(settings);
+		if (!autostart || said.load() || !steam_running()) {
+			return;
+		}
+		said.store(true);
 	}
 	if (strcmp(key, "calibration-done") == 0) {
 		p->recal_measuring.store(false);
@@ -1585,6 +1686,12 @@ rl_panel_settings_to_env(void)
 	if (!headset.empty()) {
 		U_LOG_I("Headset settings: %s", headset.c_str());
 	}
+	// riftlinux-setup record on: info logs and a session recording, as in SteamVR, before the tracker is made.
+	const std::string recording = rl::settings::diagnostics_to_env(root);
+	if (!recording.empty()) {
+		U_LOG_W("Diagnostics: the tracker's and the headset's info log, the session recorded to %s",
+		        recording.c_str());
+	}
 	// Before the compositor makes its Vulkan instance.
 	const std::string lsfg = rl::settings::lsfg_vk_to_env(root);
 	if (!lsfg.empty()) {
@@ -1617,6 +1724,8 @@ rl_panel_settings_to_env(void)
 	    {"hdr_white_bright", "XRT_COMPOSITOR_HDR_WHITE_BRIGHT"},
 	    {"backdrop_blur", "XRT_COMPOSITOR_BACKDROP_BLUR"},
 	    {"supersample_filter", "XRT_COMPOSITOR_SUPERSAMPLE_FILTER"},
+	    // The display's refresh from a display event every frame (true) or from the flips (false, default).
+	    {"vblank_events", "XRT_COMPOSITOR_VBLANK_EVENTS"},
 	};
 	for (const auto &o : picture) {
 		const cJSON *v = cJSON_IsObject(display) ? cJSON_GetObjectItemCaseSensitive(display, o.key) : nullptr;

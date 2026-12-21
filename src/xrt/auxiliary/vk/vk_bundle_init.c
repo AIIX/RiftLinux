@@ -954,6 +954,7 @@ vk_create_device(struct vk_bundle *vk,
 
 	// In compute-only mode, get a separate compute queue as the main queue.
 	struct vk_queue_pair main_queue = {0};
+	uint32_t main_family_queue_count = graphics_queue_family.queue_family.queueCount;
 	if (only_compute) {
 		struct vk_queue_family compute_queue_family = {0};
 		ret = vk_queue_family_find_and_avoid_graphics(vk, VK_QUEUE_COMPUTE_BIT, &compute_queue_family);
@@ -962,6 +963,7 @@ vk_create_device(struct vk_bundle *vk,
 		assert(compute_queue_family.queue_family.queueCount > 0);
 
 		main_queue = vk_queue_builder_add(&builder, compute_queue_family.family_index);
+		main_family_queue_count = compute_queue_family.queue_family.queueCount;
 	} else {
 		assert(graphics_queue_family.queue_family.queueCount > 0);
 
@@ -979,6 +981,10 @@ vk_create_device(struct vk_bundle *vk,
 	 * main queue index.
 	 */
 	const struct vk_queue_pair graphics_queue = vk_queue_builder_add(&builder, graphics_queue_family.family_index);
+
+	// RiftLinux: swapchain set-up on a queue of its own in the main queue's family, when it has another.
+	const struct vk_queue_pair setup_queue =
+	    vk_queue_builder_add_another(&builder, main_queue.family_index, main_family_queue_count);
 
 	VkDeviceQueueGlobalPriorityCreateInfoEXT priority_info = {
 	    .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT,
@@ -1230,6 +1236,11 @@ vk_create_device(struct vk_bundle *vk,
 
 	vk->graphics_queue = vk_insert_get_queue(vk, &graphics_queue);
 	assert(vk->graphics_queue != NULL);
+
+	vk->setup_queue = vk_insert_get_queue(vk, &setup_queue);
+	if (vk->setup_queue == NULL) {
+		vk->setup_queue = vk->main_queue;
+	}
 
 #if defined(VK_KHR_video_encode_queue)
 	vk->encode_queue = vk_insert_get_queue(vk, &encode_queue);

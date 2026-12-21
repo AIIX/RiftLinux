@@ -54,16 +54,10 @@ u_debug_gui_stop(struct u_debug_gui **debug_ui)
 #include "gui/gui_common.h"
 #include "gui/gui_imgui.h"
 
-#ifdef XRT_BUILD_DRIVER_QWERTY
-#include "qwerty_interface.h"
-#endif
 
 #include <SDL2/SDL.h>
 
 DEBUG_GET_ONCE_BOOL_OPTION(gui, "XRT_DEBUG_GUI", false)
-#ifdef XRT_BUILD_DRIVER_QWERTY
-DEBUG_GET_ONCE_BOOL_OPTION(qwerty_enable, "QWERTY_ENABLE", false)
-#endif
 
 
 /*!
@@ -87,9 +81,6 @@ struct u_debug_gui
 
 	float gui_scale;
 
-#ifdef XRT_BUILD_DRIVER_QWERTY
-	bool qwerty_enabled;
-#endif
 };
 
 struct gui_imgui
@@ -177,12 +168,6 @@ sdl2_loop_events(struct u_debug_gui *p)
 	while (SDL_PollEvent(&event)) {
 		ImGui_ImplSDL2_ProcessEvent(&event);
 
-#ifdef XRT_BUILD_DRIVER_QWERTY
-		// Caution here, qwerty driver is being accessed by the main thread as well
-		if (p->qwerty_enabled) {
-			qwerty_process_event(p->base.xsysd->static_xdevs, p->base.xsysd->static_xdev_count, event);
-		}
-#endif
 
 		if (event.type == SDL_QUIT) {
 			p->base.stopped = true;
@@ -278,10 +263,6 @@ sdl2_loop(struct u_debug_gui *p)
 	ImPlot_SetCurrentContext(plot_ctx);
 
 
-#ifdef XRT_BUILD_DRIVER_QWERTY
-	// Setup qwerty driver usage
-	p->qwerty_enabled = debug_get_bool_option_qwerty_enable();
-#endif
 
 	// Main loop
 	struct gui_imgui gui = {0};

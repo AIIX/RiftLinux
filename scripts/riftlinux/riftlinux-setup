@@ -23,6 +23,9 @@
   riftlinux-setup backdrop-blur on|off|status
                                           RiftLinux's own runtime: frosted glass for the layers an application asks it
                                           for (on by default; off: those layers without it); nothing else uses it
+  riftlinux-setup refresh-timing flips|events|status
+                                          how the compositor learns the headset's refresh: from its own flips (the
+                                          default) or from a display event every frame (the earlier way)
   riftlinux-setup ipd <mm>|auto|status    the distance between your eyes set by hand (50 to 80 mm), for a headset whose
                                           IPD slider is not read; auto follows the headset's slider again (the default)
   riftlinux-setup ipd test                what the headset's IPD slider reads while you move it (SteamVR closed)
@@ -42,9 +45,14 @@
                                           (SteamVR closed; the headset restarts into pairing mode and back)
   riftlinux-setup recalibrate             measure every sensor again, as on a first start (after moving sensors):
                                           at once while SteamVR runs, else at the next start; the floor is kept
-  riftlinux-setup record on|off|status    record SteamVR's sessions for a bug report (from its next start): the
-                                          sensors' views, tracking and output, into ~/.cache/riftlinux, and the
-                                          tracker's details in SteamVR's log; large files, turn it off after
+  riftlinux-setup record on|off|status    record sessions for a bug report, SteamVR's and RiftLinux's runtime's
+                                          (from their next start): the sensors' views, tracking and output, into
+                                          ~/.cache/riftlinux, and the tracker's details in their logs; large
+                                          files, turn it off after
+  riftlinux-setup xrizer <folder>|auto|status
+                                          which xrizer riftlinux-run --xrizer uses for SteamVR games without
+                                          SteamVR: found by itself (auto), or the folder given (its bin/linux64
+                                          folder or vrclient.so also do); status says which and where from
   riftlinux-setup autostart on|off|status Steam starts SteamVR when the Rift is put on or picked up (on by default;
                                           off if you use RiftLinux's own runtime without SteamVR); at once
   riftlinux-setup autostart trigger put-on|pick-up|default
@@ -58,6 +66,11 @@
                                           a SteamVR that Steam's graphics driver check starts (older GE-Proton
                                           builds do as Steam starts) stays in standby until the Rift is put on
                                           (stay, the default), or quits again unless the Rift is put on (quit)
+  riftlinux-setup autostart target steamvr|rift-home|app <command>|status
+                                          what putting the Rift on (or picking it up) starts: SteamVR (the default),
+                                          Rift Home, or another application on RiftLinux's own runtime (the headset
+                                          watch service starts it, without Steam); nothing starts while SteamVR or
+                                          the runtime uses the headset
   riftlinux-setup controller-alignment status|on|off|forget
                                           a controller whose motion sensor disagrees with its LEDs (turned, or its
                                           accelerometer off) has that learned by itself and corrected; status shows
@@ -65,6 +78,9 @@
   riftlinux-setup controller-tracking current|0.1.4|status
                                           the controllers' tracking as up to RiftLinux 0.1.4, should the current one
                                           not suit a setup
+  riftlinux-setup detector v2|original|status
+                                          the sensors' blob detector: v2 (the default), or the original one
+                                          RiftLinux started from (0.1.7's) should v2 not suit a setup
   riftlinux-setup controller-coast <ms>|status
                                           how long a controller out of the sensors' view is carried on by its motion
                                           sensor before it is held (1000 by default, 300 before)
@@ -267,6 +283,7 @@ SETTINGS_KEYS = {
     ("controllers", "sleep_after_min"): ("number", None, 60, "5 (1 to 60; negative: kept awake)"),
     ("controllers", "coast_ms"): ("number", 150, 2000, "1000 (150 to 2000)"),
     ("controllers", "tracking"): ("choice", None, ("current", "0.1.4"), '"current"'),
+    ("tracking", "blob_detector"): ("choice", None, ("original", "v2"), '"v2"'),
     ("headset", "wear_sensor"): ("bool", None, None, "true"),
     ("headset", "worn_above"): ("number", 0, 65535, "30"),
     ("headset", "unworn_below"): ("number", 0, 65535, "15"),
@@ -276,10 +293,14 @@ SETTINGS_KEYS = {
     ("headset", "not_worn"): ("choice", None, ("black", "off"), '"black"'),
     ("headset", "black_then_off_min"): ("number", None, 10080, "10 (negative: never; at most a week)"),
     ("headset", "ipd_mm"): ("number", 0, 80, "0: the headset's IPD slider (by hand: 50 to 80)"),
+    ("headset", "ipd_filter"): ("bool", None, None, "true: the slider's jitter left out (false: every 0.1 mm)"),
+    ("headset", "wear_learn"): ("bool", None, None, "true: a sensor reading low on a face learns its own limits"),
     ("display", "direct_mode"): ("bool", None, None, "true"),
     ("display", "backdrop_blur"): ("bool", None, None, "true"),
+    ("display", "vblank_events"): ("bool", None, None, "false: the refresh from the flips (true: a display event every frame)"),
     ("display", "lsfg_vk"): ("bool", None, None, "false"),
     ("diagnostics", "record"): ("bool", None, None, "false"),
+    ("xrizer", "dir"): ("xrizer", None, None, "found by itself"),
 }
 
 
@@ -301,6 +322,9 @@ def settings_problems(s):
         elif kind == "choice" and v not in high:
             problems.append(f"{name} should be " + " or ".join(f'"{c}"' for c in high) +
                             f", is {json.dumps(v)}: the driver uses {default}")
+        elif kind == "xrizer" and (not isinstance(v, str) or xrizer_folder(v) is None):
+            problems.append(f"{name} should be xrizer's folder (with bin/linux64/vrclient.so), is {json.dumps(v)}: "
+                            f"riftlinux-run --xrizer looks for it by itself (riftlinux-setup xrizer status)")
         elif kind == "number":
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 problems.append(f"{name} should be a number, is {json.dumps(v)}: the driver uses {default}")
@@ -599,6 +623,20 @@ def check_steam_runtime(p, opts):
     return result("steamruntime", title, "fix", why + f" It will be linked to {source}.", fix, "user")
 
 
+def check_xrizer(p, opts):
+    title = "xrizer (SteamVR games without SteamVR)"
+    try:
+        s = load_settings(p)
+    except BadSettings:
+        s = {}
+    folder, where = find_xrizer(s)
+    if folder:
+        return result("xrizer", title, "ok", f"{folder} ({where}): riftlinux-run --xrizer %command% in a game's "
+                      "launch options")
+    return result("xrizer", title, "info", "Not installed (optional): SteamVR games run in SteamVR as usual. For "
+                  "them without SteamVR: install xrizer, or riftlinux-setup xrizer <folder>.")
+
+
 def check_package(p, opts):
     if not os.path.exists(p.manifest) or not os.path.exists(p.driver_so):
         return result("package", "Driver package", "error",
@@ -841,7 +879,10 @@ def own_processes_by_exe():
         try:
             if os.stat(f"/proc/{pid}").st_uid != uid:
                 continue
+            # A program replaced by an update while it runs reads "... (deleted)": still the same program.
             exe = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
+            if exe.endswith(" (deleted)"):
+                exe = exe[:-len(" (deleted)")]
         except OSError:
             continue
         found.setdefault(exe, []).append(int(pid))
@@ -1173,6 +1214,72 @@ def check_nvidia_vrr(p, opts):
     return result("nvidia-vrr", title, "warn", detail)
 
 
+def flatpak_nvidia_gl():
+    """The NVIDIA driver's version, the Flatpak installations with apps in them, and whether the matching NVIDIA GL
+    extension (its user-space part for Flatpak apps, which has to match the kernel driver exactly) is installed in
+    any of them; None when there is no NVIDIA driver or no Flatpak app."""
+    try:
+        with open("/sys/module/nvidia/version") as f:
+            version = f.read().strip()
+    except OSError:
+        return None
+    if not version:
+        return None
+    home = os.path.expanduser("~")
+    data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local/share")
+    with_apps, installed = [], set()
+    for name, base in (("user", os.path.join(data, "flatpak")), ("system", "/var/lib/flatpak")):
+        try:
+            apps = [a for a in os.listdir(os.path.join(base, "app")) if not a.endswith((".Locale", ".Debug"))]
+        except OSError:
+            apps = []
+        try:
+            runtimes = os.listdir(os.path.join(base, "runtime"))
+        except OSError:
+            runtimes = []
+        installed.update(r for r in runtimes if r.startswith("org.freedesktop.Platform.GL.nvidia-"))
+        if apps:
+            with_apps.append(name)
+    if not with_apps:
+        return None
+    suffix = version.replace(".", "-")
+    return {"version": version, "with_apps": with_apps,
+            "matching": "org.freedesktop.Platform.GL.nvidia-" + suffix in installed,
+            "others": sorted(r.split("nvidia-", 1)[1].replace("-", ".") for r in installed),
+            "ids": ("org.freedesktop.Platform.GL.nvidia-" + suffix, "org.freedesktop.Platform.GL32.nvidia-" + suffix)}
+
+
+def check_flatpak_nvidia_gl(p, opts):
+    """Flatpak apps after an NVIDIA update without the matching GL extension draw on the CPU (a Flatpak browser or
+    video app in Rift Home then slows the whole headset's picture), and Flatpak VR apps or Steam may not start."""
+    title = "NVIDIA driver for Flatpak apps"
+    if not nvidia_loaded():
+        return result("flatpak-nvidia", title, "ok", "not an NVIDIA GPU")
+    found = flatpak_nvidia_gl()
+    if found is None:
+        return result("flatpak-nvidia", title, "ok", "no Flatpak apps")
+    if found["matching"]:
+        return result("flatpak-nvidia", title, "ok", f"Flatpak apps have the NVIDIA extension for {found['version']}.")
+    have = (f"the NVIDIA extension for {', '.join(found['others'])} only" if found["others"]
+            else "no NVIDIA extension")
+    cmds = []
+    for where in found["with_apps"]:
+        flag = "--user " if where == "user" else ""
+        cmds.append(f"flatpak install {flag}flathub {found['ids'][0]} {found['ids'][1]}")
+    detail = (f"The NVIDIA driver is {found['version']}, but Flatpak apps have {have} "
+              f"({' and '.join(i + ' installation' for i in found['with_apps'])}). They then draw without the "
+              "graphics card (on the CPU, slowly), and Flatpak VR apps or Steam may not start. Install the matching "
+              "one: " + "; ".join(cmds))
+
+    def fix():
+        subprocess.run(["flatpak", "install", "--user", "-y", "flathub", found["ids"][0], found["ids"][1]],
+                       check=False)
+
+    if found["with_apps"] == ["user"] and shutil.which("flatpak"):
+        return result("flatpak-nvidia", title, "fix", detail, fix, "user")
+    return result("flatpak-nvidia", title, "warn", detail)
+
+
 def lsfg_vk_manifest():
     """The manifest an installed lsfg-vk (Lossless Scaling's frame generation for Linux) gives the Vulkan loader: an
     implicit layer, loaded into every Vulkan program that does not set DISABLE_LSFGVK. None when not installed."""
@@ -1341,6 +1448,28 @@ def cmd_controller_tracking(p, opts):
     return 0
 
 
+def blob_detector_text(s):
+    t = s.get("tracking") if isinstance(s.get("tracking"), dict) else {}
+    return "original" if t.get("blob_detector") == "original" else "v2"
+
+
+def cmd_detector(p, opts):
+    """settings.json tracking.blob_detector: "v2" our blob detector, "original" the one RiftLinux started from.
+    Read when SteamVR or the runtime starts."""
+    s = load_settings(p)
+    t = s.get("tracking") if isinstance(s.get("tracking"), dict) else {}
+    if opts.mode == "status":
+        print("Blob detector: " + blob_detector_text(s))
+        return 0
+    t["blob_detector"] = opts.mode
+    s["tracking"] = t
+    write_json(p.settings, s)
+    print(f"Blob detector {opts.mode} (from the next start)." +
+          (" The detector of RiftLinux 0.1.7; v2 is the default. If v2 tracks worse on your setup, please report "
+           "it, with a recording: `riftlinux-setup record on`." if opts.mode == "original" else ""))
+    return 0
+
+
 def cmd_controller_coast(p, opts):
     """settings.json controllers.coast_ms: how long a Touch controller the sensors no longer see is carried on by its
     motion sensor before it is held where it is. 1000, as the Oculus runtime, is the default; 300 was RiftLinux's before.
@@ -1448,6 +1577,23 @@ def cmd_ipd(p, opts):
         return ipd_test(p)
     s = load_settings(p)
     headset = s.get("headset") if isinstance(s.get("headset"), dict) else {}
+    if opts.value == "filter":
+        # The slider's own jitter, spikes and drift left out (default), or every change of 0.1 mm taken at once.
+        if opts.extra not in ("on", "off", None, "status"):
+            print("riftlinux-setup ipd filter on|off|status")
+            return 2
+        if opts.extra in ("on", "off"):
+            if opts.extra == "on":
+                headset.pop("ipd_filter", None)
+            else:
+                headset["ipd_filter"] = False
+            s["headset"] = headset
+            write_json(p.settings, s)
+        on = headset.get("ipd_filter", True) is not False
+        print("IPD slider: " + ("its own jitter learned and left out; a move of the slider is followed" if on else
+                                "every change of 0.1 mm is taken at once (as before 0.1.8)")
+              + (" (from SteamVR's or the runtime's next start)." if opts.extra in ("on", "off") else "."))
+        return 0
     if opts.value == "auto":
         headset.pop("ipd_mm", None)
     else:
@@ -1789,16 +1935,33 @@ def check_openxr(p, opts):
     want = getattr(opts, "openxr", None)
     steamxr = os.path.join(p.steamvr, "steamxr_linux64.json") if p.steamvr else None
 
-    def fix():
-        backup_link(p.openxr_active)
-        os.makedirs(os.path.dirname(p.openxr_active), exist_ok=True)
-        tmp = p.openxr_active + ".tmp-riftlinux"
+    # SteamVR also checks the 32-bit runtime (active_runtime.i686.json): without it, it warns that it is not the
+    # default OpenXR runtime.
+    steamxr32 = os.path.join(p.steamvr, "steamxr_linux32.json") if p.steamvr else None
+    active32 = os.path.join(os.path.dirname(p.openxr_active), "active_runtime.i686.json")
+
+    def link(target, path):
+        backup_link(path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp-riftlinux"
         if os.path.lexists(tmp):
             os.unlink(tmp)
-        os.symlink(steamxr, tmp)
-        os.replace(tmp, p.openxr_active)
+        os.symlink(target, tmp)
+        os.replace(tmp, path)
+
+    def fix32():
+        if steamxr32 and os.path.exists(steamxr32):
+            link(steamxr32, active32)
+
+    def fix():
+        link(steamxr, p.openxr_active)
+        fix32()
 
     if kind == "steamvr":
+        if steamxr32 and os.path.exists(steamxr32) and not os.path.lexists(active32):
+            return result("openxr", "OpenXR runtime", "fix",
+                          "SteamVR, but not as the 32-bit runtime: SteamVR warns that it isn't the default OpenXR "
+                          "runtime; its 32-bit runtime will be set as well.", fix32, "user")
         return result("openxr", "OpenXR runtime", "ok", "SteamVR (OpenXR games go through SteamVR and this driver).")
     if not steamxr or not os.path.exists(steamxr):
         return result("openxr", "OpenXR runtime", "info", f"{kind}; SteamVR's OpenXR runtime file not found.")
@@ -1850,14 +2013,78 @@ def check_chaperone(p, opts):
                     u[k] = v
         write_json(p.chaperone, c2, indent=3)
 
+    info = boundary_info(p)
+    if complete and info and not info["default"]:
+        return result("room", "Room setup", "ok",
+                      f"Your boundary: {info['walls']} walls, play area {info['play'][0]:.2f} x {info['play'][1]:.2f} m.")
     if complete:
-        return result("room", "Room setup", "ok", "Standing and seated set, 2 x 2 m bounds or your own.")
+        return result("room", "Room setup", "ok",
+                      "Standing and seated set, 2 x 2 m with no walls drawn: draw your boundary in the Rift tab "
+                      "(Display & status, Boundary).")
     # The driver gives SteamVR a standing room itself at each start when none is set up: nothing to
     # write. `repair` still writes one, for a driver older than that.
     return result("room", "Room setup", "ok",
-                  "None saved: the driver gives SteamVR a standing 2 x 2 m room at each start, so no Room Setup is "
-                  "needed (SteamVR's Room Setup sets your own).", fix if getattr(opts, "cmd", None) == "repair" else None,
+                  "No boundary drawn: the driver gives SteamVR a standing 2 x 2 m room with no walls shown. Draw "
+                  "yours in the Rift tab (Display & status, Boundary).",
+                  fix if getattr(opts, "cmd", None) == "repair" else None,
                   "user" if getattr(opts, "cmd", None) == "repair" else None)
+
+
+DRAWN_ROOM = os.path.join(XDG_CONFIG, "riftlinux", "room.json")
+
+
+def boundary_info(p):
+    """The room: the boundary drawn in the Rift tab (room.json, which the driver hands SteamVR), else SteamVR's room
+    for this driver's universe; its walls and play area, and whether it is the 2 x 2 m one the driver or `repair`
+    gives (no walls drawn); None without one."""
+    drawn = read_json(DRAWN_ROOM) if os.path.exists(DRAWN_ROOM) else None
+    if drawn:
+        uni = next(iter(drawn.get("universes", [])), {})
+        if uni.get("collision_bounds"):
+            return {"walls": len(uni["collision_bounds"]), "play": uni.get("play_area") or [0, 0], "default": False,
+                    "drawn": True}
+    if not p.chaperone:
+        return None
+    c = read_json(p.chaperone) or {}
+    uni = next((u for u in c.get("universes", []) if str(u.get("universeID")) == UNIVERSE), None)
+    if uni is None or not uni.get("collision_bounds"):
+        return None
+    walls = uni["collision_bounds"]
+    play = uni.get("play_area") or [0, 0]
+    default = walls == default_universe()["collision_bounds"] and list(play) == [2, 2]
+    return {"walls": len(walls), "play": play, "default": default}
+
+
+def cmd_boundary(p, opts):
+    action = getattr(opts, "action", None) or "status"
+    info = boundary_info(p)
+    if action == "status":
+        if info is None:
+            print("No boundary: SteamVR gets the driver's standing 2 x 2 m room at each start, with no walls shown.")
+        elif info["default"]:
+            print("No boundary drawn: a standing 2 x 2 m room with no walls shown.")
+        else:
+            print(f"Boundary: {info['walls']} walls, play area {info['play'][0]:.2f} x {info['play'][1]:.2f} m "
+                  f"({p.chaperone}).")
+        print("Draw or change it in the Rift tab: Display & status, Boundary (Draw, Stationary, Remove).")
+        return 0
+    if busy_runtime() in ("vrserver", "vrcompositor"):
+        print("SteamVR runs: use the Rift tab (Display & status, Boundary, Remove).")
+        return 1
+    if info is None:
+        print("No boundary to remove.")
+        return 0
+    if info.get("drawn"):
+        backup(DRAWN_ROOM)
+        os.remove(DRAWN_ROOM)
+        print("Boundary removed: the next start of SteamVR gives the standing 2 x 2 m room again (no walls shown).")
+        return 0
+    c = read_json(p.chaperone) or {}
+    backup(p.chaperone)
+    c["universes"] = [u for u in c.get("universes", []) if str(u.get("universeID")) != UNIVERSE]
+    write_json(p.chaperone, c, indent=3)
+    print("Boundary removed: the next start of SteamVR gives the standing 2 x 2 m room again (no walls shown).")
+    return 0
 
 
 def direct_mode_state(p):
@@ -1911,15 +2138,17 @@ def check_settings(p, opts):
     problems = settings_problems(s or {})
     return result("settings", "RiftLinux settings", "warn" if problems else "ok",
                   ("; ".join(problems) + ". " if problems else "") +
-                  f"Direct mode {'on' if sett else 'off'}; SteamVR starts by itself: "
-                  f"{autostart_text(s or {}) if autostart_on(s or {}) else 'off (riftlinux-setup autostart on)'}; "
+                  f"Direct mode {'on' if sett else 'off'}; putting the headset on starts "
+                  f"{autostart_target_text(s or {}) if autostart_on(s or {}) else 'nothing (riftlinux-setup autostart on)'}"
+                  f"{'' if autostart_target(s or {})[0] != 'steamvr' or not autostart_on(s or {}) else ' (' + autostart_text(s or {}) + ')'}; "
                   f"Steam's menu over a "
                   f"starting game: {'closed' if game_menu_closed(s or {}) else 'kept (riftlinux-setup game-menu close)'}"
                   f"; SteamVR's standby ends when the headset "
                   f"{'moves or is worn' if standby_by_pick_up(s or {}) else 'is worn'}"
                   f"; controllers sleep: "
                   f"{'never' if controller_sleep_min(s or {}) is None else str(controller_sleep_min(s or {})) + ' min'}"
-                  f" after the headset is off; headset taken off: {not_worn_text(headset_settings(s or {}))}"
+                  f" after the headset is off; blob detector: {blob_detector_text(s or {})}"
+                  f"; headset taken off: {not_worn_text(headset_settings(s or {}))}"
                   f"; {motion_text(headset_settings(s or {}))}"
                   f"; {p.settings}.")
 
@@ -3268,12 +3497,12 @@ def spud_download(opts, serial):
     return data if calibration_make(serial, data) else None
 
 
-CHECKS = [check_arch, check_steam, check_steam_runtime, check_package, check_registered, check_other_drivers, check_sandboxed, check_nvidia_vrr, check_lsfg_vk, check_ipd, check_controller_alignment, check_controller_coast, check_enabled, check_devices,
+CHECKS = [check_arch, check_steam, check_steam_runtime, check_package, check_registered, check_other_drivers, check_sandboxed, check_nvidia_vrr, check_flatpak_nvidia_gl, check_lsfg_vk, check_ipd, check_controller_alignment, check_controller_coast, check_enabled, check_devices,
           check_lsusb, check_access, check_hid_bound, check_usb_power, check_holders, check_headset_mode, check_display, check_priority,
           check_openvr_runtime, check_steamvr_launch, check_steamvr_tool, check_env_overrides, check_launch_options,
           check_leaked_handles, check_steamvr_home_leftover, check_test_leftovers, check_proton_probe,
           check_watchdog_loaded, check_openxr, check_chaperone,
-          check_settings, check_realtime, check_calibration, check_uniformity, check_native]
+          check_settings, check_realtime, check_calibration, check_uniformity, check_native, check_xrizer]
 REPAIR = {"enabled", "priority", "room", "settings", "registered", "others", "sandboxed", "usbpower", "lsusb", "launch",
           "hidbind", "steamruntime"}
 
@@ -3454,7 +3683,8 @@ def cmd_direct(p, opts):
 
 
 def cmd_record(p, opts):
-    """settings.json diagnostics.record: SteamVR's sessions recorded (from its next start) for a bug report."""
+    """settings.json diagnostics.record: sessions recorded (from the next start of SteamVR or RiftLinux's runtime) for
+    a bug report."""
     s = load_settings(p)
     diag = s.get("diagnostics") if isinstance(s.get("diagnostics"), dict) else {}
     where = os.path.join(XDG_CACHE, "riftlinux")
@@ -3477,14 +3707,113 @@ def cmd_record(p, opts):
             s.pop("diagnostics", None)
     write_json(p.settings, s)
     if opts.mode == "on":
-        print(f"Recording on, from SteamVR's next start: each session goes to {where.replace(HOME, '~', 1)}/"
-              "riftlinux-<date>-<time>.ctdata (large: tens of MB a minute), the tracker's details to SteamVR's log "
-              "(~/.steam/steam/logs/vrstartup-linux.txt). Attach both to the bug report, then: riftlinux-setup "
-              "record off")
+        print(f"Recording on, from the next start of SteamVR or RiftLinux's runtime (Rift Home): each session goes "
+              f"to {where.replace(HOME, '~', 1)}/riftlinux-<date>-<time>.ctdata (large: tens of MB a minute), the "
+              "tracker's details to SteamVR's log (~/.steam/steam/logs/vrstartup-linux.txt) or the runtime's "
+              "(~/.cache/riftlinux/runtime.log). Attach the recording and riftlinux-setup report to the bug report, "
+              "then: riftlinux-setup record off")
     else:
-        print("Recording off, from SteamVR's next start; recordings already made stay until you delete them.")
+        print("Recording off, from the next start of SteamVR or RiftLinux's runtime; recordings already made stay "
+              "until you delete them.")
     return 0
 
+
+
+# xrizer's runtime folder is the one holding bin/linux64/vrclient.so (a library, so never in a bin folder of programs).
+# Where packages and builds put it: the AUR (/opt/xrizer), other distributions (/usr/lib, /usr/lib64, Debian's and
+# Ubuntu's multiarch folder, /usr/local, /usr/share), Nix (its profiles' lib/xrizer), or the user's own.
+XRIZER_LIB = os.path.join("bin", "linux64", "vrclient.so")
+
+
+def xrizer_places():
+    user = os.environ.get("USER") or os.path.basename(HOME)
+    return ["/opt/xrizer", "/usr/lib/xrizer", "/usr/lib64/xrizer", "/usr/lib/x86_64-linux-gnu/xrizer",
+            "/usr/local/lib/xrizer", "/usr/local/lib64/xrizer", "/usr/share/xrizer",
+            os.path.join(HOME, ".local", "share", "xrizer"), os.path.join(HOME, ".local", "lib", "xrizer"),
+            "/run/current-system/sw/lib/xrizer", f"/etc/profiles/per-user/{user}/lib/xrizer",
+            os.path.join(HOME, ".nix-profile", "lib", "xrizer")]
+
+
+def xrizer_folder(path):
+    """@p path as xrizer's runtime folder (the folder, its bin/linux64 folder or vrclient.so itself), its real place
+    (links followed: Steam's container does not follow them); None when no vrclient.so is there."""
+    path = os.path.normpath(os.path.abspath(os.path.expanduser(path)))
+    if os.path.basename(path) == "vrclient.so":
+        path = os.path.dirname(os.path.dirname(os.path.dirname(path)))
+    elif path.endswith(os.path.join("bin", "linux64")):
+        path = os.path.dirname(os.path.dirname(path))
+    elif os.path.basename(path) == "bin":
+        path = os.path.dirname(path)
+    if os.path.basename(path) == "SteamVR" or not os.path.isfile(os.path.join(path, XRIZER_LIB)):
+        return None
+    return os.path.realpath(path)
+
+
+def find_xrizer(s):
+    """(folder, where it came from) for riftlinux-run --xrizer, or (None, None): RIFTLINUX_XRIZER_DIR, this tool's
+    setting, then where xrizer's own instructions have it (VR_OVERRIDE, the runtimes in openvrpaths.vrpath, SteamVR's
+    left out), then the places packages put it."""
+    candidates = [(os.environ.get("RIFTLINUX_XRIZER_DIR"), "RIFTLINUX_XRIZER_DIR")]
+    x = s.get("xrizer") if isinstance(s.get("xrizer"), dict) else {}
+    candidates.append((x.get("dir") if isinstance(x.get("dir"), str) else None, "set with riftlinux-setup xrizer"))
+    candidates.append((os.environ.get("VR_OVERRIDE"), "VR_OVERRIDE"))
+    vrpaths = os.path.join(XDG_CONFIG, "openvr", "openvrpaths.vrpath")
+    try:
+        listed = json.load(open(vrpaths)).get("runtime", [])
+    except (OSError, ValueError, AttributeError):
+        listed = []
+    candidates += [(d, vrpaths.replace(HOME, "~", 1)) for d in listed if isinstance(d, str)]
+    candidates += [(d, "found there") for d in xrizer_places()]
+    for d, where in candidates:
+        if d:
+            folder = xrizer_folder(d)
+            if folder:
+                return folder, where
+    return None, None
+
+
+def cmd_xrizer(p, opts):
+    """settings.json xrizer.dir: the xrizer riftlinux-run --xrizer uses; status, auto, path (the folder alone, for
+    riftlinux-run), or a folder to use."""
+    s = load_settings(p)
+    value = opts.value or "status"
+    if value == "path":
+        folder, _ = find_xrizer(s)
+        if folder:
+            print(folder)
+            return 0
+        return 1
+    if value == "status":
+        folder, where = find_xrizer(s)
+        if folder:
+            print(f"xrizer: {folder} ({where}). Steam's launch options for a SteamVR game without SteamVR: "
+                  "riftlinux-run --xrizer %command%")
+        else:
+            print("xrizer: not found. Install it (Arch, CachyOS: the AUR package xrizer-git), or name its folder: "
+                  "riftlinux-setup xrizer <folder>")
+        return 0
+    if value == "auto":
+        x = s.get("xrizer") if isinstance(s.get("xrizer"), dict) else {}
+        x.pop("dir", None)
+        if x:
+            s["xrizer"] = x
+        else:
+            s.pop("xrizer", None)
+        write_json(p.settings, s)
+        folder, where = find_xrizer(s)
+        print(f"xrizer found by itself: {folder} ({where})" if folder else
+              "xrizer found by itself: none installed where it is looked for")
+        return 0
+    folder = xrizer_folder(value)
+    if folder is None:
+        print(f"No xrizer in {value}: it needs bin/linux64/vrclient.so (xrizer's build, or its release unpacked).")
+        return 1
+    x = s.get("xrizer") if isinstance(s.get("xrizer"), dict) else {}
+    x["dir"] = folder
+    s["xrizer"] = x
+    write_json(p.settings, s)
+    print(f"riftlinux-run --xrizer now uses {folder}; riftlinux-setup xrizer auto finds it by itself again.")
+    return 0
 
 def autostart_on(s):
     """settings.json steamvr.start_when_put_on, read as the watchdog reads it: on unless set to false."""
@@ -3525,15 +3854,90 @@ def driver_check_text(s):
     return "stays, in standby until the Rift is put on"
 
 
+HEADSET_WATCH_UNIT = "riftlinux-headset-watch.service"
+RIFT_HOME_START = "rift-home-start"
+
+
+def cmd_autostart_target(p, opts, s):
+    """riftlinux-setup autostart target steamvr|rift-home|app <command>|status. Exit codes: 0 done (status: printed),
+    1 the headset watch service could not be switched (the setting is saved), 2 wrong use, 3 rift-home-start is not
+    installed."""
+    value = opts.value or "status"
+    if value == "status":
+        target, app = autostart_target(s)
+        # First line for programs (Rift Home's switch), the second for people.
+        print(f"target: {target}" + (f" {app}" if target == "app" else ""))
+        print(f"Putting the headset on (or picking it up) starts {autostart_target_text(s)}.")
+        return 0
+    if value not in ("steamvr", "rift-home", "app") or (value == "app" and not opts.command):
+        print("riftlinux-setup autostart target steamvr|rift-home|app <command>|status")
+        return 2
+    if value == "rift-home" and not shutil.which(RIFT_HOME_START):
+        print(f"Rift Home is not installed ({RIFT_HOME_START} not found): install it first.")
+        return 3
+    steamvr = s.get("steamvr") if isinstance(s.get("steamvr"), dict) else {}
+    if value == "steamvr":
+        steamvr.pop("start_target", None)
+        steamvr.pop("start_app", None)
+    else:
+        steamvr["start_target"] = "app"
+        steamvr["start_app"] = RIFT_HOME_START if value == "rift-home" else opts.command
+    if steamvr:
+        s["steamvr"] = steamvr
+    else:
+        s.pop("steamvr", None)
+    write_json(p.settings, s)
+    ok = headset_watch_sync(s)
+    print(f"Putting the headset on (or picking it up) starts {autostart_target_text(s)}." +
+          ("" if value == "steamvr" else " Nothing starts while SteamVR or RiftLinux's own runtime uses the headset."))
+    if (steamvr.get("start_when_put_on") is False):
+        print("Autostart is off (riftlinux-setup autostart on): until it is on, nothing starts.")
+    return 0 if ok else 1
+
+
+def autostart_target(s):
+    """settings.json steamvr.start_target and start_app: ("steamvr", None), ("rift-home", command) or ("app", command)."""
+    steamvr = s.get("steamvr") if isinstance(s.get("steamvr"), dict) else {}
+    if steamvr.get("start_target") != "app":
+        return "steamvr", None
+    app = steamvr.get("start_app") or RIFT_HOME_START
+    return ("rift-home" if app == RIFT_HOME_START else "app"), app
+
+
+def autostart_target_text(s):
+    target, app = autostart_target(s)
+    return {"steamvr": "SteamVR", "rift-home": "Rift Home"}.get(target, f"the application `{app}`")
+
+
+def headset_watch_sync(s, quiet=False):
+    """The headset watch service (riftlinux-headset-watch) running exactly while the start target is an application:
+    it starts the application when the headset is put on, without Steam; Steam's watchdog starts SteamVR otherwise.
+    Returns True when systemctl did what was asked (or there is no systemd user manager to ask)."""
+    target, _ = autostart_target(s)
+    if not shutil.which("systemctl"):
+        return True
+    want = target != "steamvr"
+    args = ["systemctl", "--user", "enable" if want else "disable", "--now", HEADSET_WATCH_UNIT]
+    r = subprocess.run(args, capture_output=True, text=True)
+    if r.returncode != 0 and not quiet:
+        print(f"{' '.join(args)}: {(r.stderr or r.stdout).strip()}")
+    return r.returncode == 0
+
+
 def cmd_autostart(p, opts):
-    """settings.json steamvr.start_when_put_on, start_on_pick_up, quit_if_not_put_on: the driver's watchdog in Steam
-    starts SteamVR when the Rift is put on or picked up (it reads them every second); a SteamVR a pick-up started
-    quits again when the Rift is not put on (read at SteamVR's start)."""
+    """settings.json steamvr.start_when_put_on, start_on_pick_up, quit_if_not_put_on, start_target, start_app: the
+    driver's watchdog in Steam starts SteamVR when the Rift is put on or picked up (it reads them every second), or,
+    with start_target "app", the headset watch service starts Rift Home (or another application) instead, without
+    Steam; a SteamVR a pick-up started quits again when the Rift is not put on (read at SteamVR's start)."""
     s = load_settings(p)
     if opts.mode == "status":
-        print(f"SteamVR starts by itself: {autostart_text(s)}")
+        print(f"Putting the headset on starts: {autostart_target_text(s)}")
+        print("SteamVR starts by itself: " + (autostart_text(s) if autostart_target(s)[0] == "steamvr" else
+                                              "no (putting the headset on starts " + autostart_target_text(s) + ")"))
         print(f"A SteamVR that Steam's graphics driver check started: {driver_check_text(s)}")
         return 0
+    if opts.mode == "target":
+        return cmd_autostart_target(p, opts, s)
     want = {"trigger": ("put-on", "pick-up", "default"), "quit-unused": ("on", "off"),
             "driver-check": ("stay", "quit")}.get(opts.mode)
     if want and opts.value not in want:
@@ -3716,6 +4120,33 @@ def cmd_backdrop_blur(p, opts):
     return 0
 
 
+def cmd_refresh_timing(p, opts):
+    """settings.json display.vblank_events: how the compositor learns when the headset refreshes. Default (key absent or
+    false): from its own flips. true: a display event registered every frame, the earlier way; on NVIDIA each one
+    waits whenever another program holds the driver's main lock. Read when SteamVR or the runtime starts."""
+    s = load_settings(p)
+    display = s.get("display") if isinstance(s.get("display"), dict) else {}
+    if opts.mode == "status":
+        events = display.get("vblank_events") is True
+        print("Refresh timing: " + ("a display event every frame (the earlier way)" if events else
+                                    "from the compositor's flips (the default)"))
+        return 0
+    if opts.mode == "flips":
+        display.pop("vblank_events", None)
+    else:
+        display["vblank_events"] = True
+    if display:
+        s["display"] = display
+    else:
+        s.pop("display", None)
+    write_json(p.settings, s)
+    if opts.mode == "flips":
+        print("Flips: the refresh is taken from the compositor's flips (from the next start of SteamVR or the runtime).")
+    else:
+        print("Events: a display event every frame, the earlier way (from the next start of SteamVR or the runtime).")
+    return 0
+
+
 WEAR_DEFAULTS = {"worn_above": 30, "unworn_below": 15}
 
 
@@ -3801,6 +4232,36 @@ def cmd_wear_sensor(p, opts):
         return wear_test(p)
     s = load_settings(p)
     h = headset_settings(s)
+    if opts.mode == "learn":
+        # A sensor reading low on a face learns this headset's own limits (default), or the limits alone.
+        arg = opts.values[0] if opts.values else "status"
+        learned = sorted(glob.glob(os.path.join(XDG_CONFIG, "monado", "rift", "wear_*.json")))
+        if arg in ("on", "off"):
+            headset = s.get("headset") if isinstance(s.get("headset"), dict) else {}
+            if arg == "on":
+                headset.pop("wear_learn", None)
+            else:
+                headset["wear_learn"] = False
+            s["headset"] = headset
+            write_json(p.settings, s)
+            h = headset
+        elif arg == "forget":
+            for f in learned:
+                backup(f)
+                os.remove(f)
+            print(f"Forgot {len(learned)} headset's learned limits; learned again while worn.")
+            return 0
+        elif arg != "status":
+            print("riftlinux-setup wear-sensor learn on|off|forget|status")
+            return 2
+        on = h.get("wear_learn", True) is not False
+        print("Wear sensor learning: " + ("on: a sensor that reads low on a face learns this headset's own limits "
+                                          "while it is worn" if on else "off: the limits alone decide"))
+        for f in learned:
+            j = read_json(f) or {}
+            print(f"  {os.path.basename(f)}: worn above {j.get('worn_above')}, not worn below {j.get('unworn_below')} "
+                  f"(reads {j.get('worn')} worn, {j.get('rest')} lying)")
+        return 0
     if opts.mode == "status":
         if h.get("wear_sensor", True) is False:
             print("Wear sensor: off; the headset counts as worn whenever SteamVR or the runtime runs (the display "
@@ -4129,6 +4590,8 @@ def cmd_register(p, opts):
         # The driver is built for x86-64: registered here, SteamVR could only fail to load it.
         log("not an x86-64 computer: the driver is not registered")
         return 0
+    # The headset watch service (Rift Home started by putting the headset on) as the setting says, at each login.
+    headset_watch_sync(load_settings(p), quiet=True)
     # Steam's newer layout leaves out the runtime SteamVR Home's launcher needs (issue #7): linked again at each login
     # and headset plug-in, as Steam may update in between. The older layout has it and is left as it is.
     for state in steam_runtime_states():
@@ -4422,9 +4885,9 @@ def cmd_recalibrate(p, opts):
                   "(Display & status page).")
             return 2
         if answer.get("started"):
-            print("Measuring every sensor again: put the headset on, face the sensors and slowly turn your head left "
-                  "and right, then up and down, until the measuring notice goes away. Your floor carries over; if it "
-                  "is off afterwards, use Set floor in the Rift tab.")
+            print("Measuring every sensor again: set the headset down where every sensor sees it and leave it still "
+                  "for a few seconds, until the measuring notice goes away. Your floor carries over; if it is off "
+                  "afterwards, use Set floor in the Rift tab.")
             return 0
         print("Not now: the sensors are being solved right now; try again in a moment.")
         return 1
@@ -4441,9 +4904,9 @@ def cmd_recalibrate(p, opts):
             moved.append(rig.replace(HOME, "~", 1))
     if moved:
         print("Set aside: " + ", ".join(moved) + " (as .before-recalibration). The next start of SteamVR (or "
-              "riftlinux-runtime) measures every sensor again: put the headset on, face the sensors and slowly turn "
-              "your head left and right, then up and down, until the measuring notice goes away. Then check the "
-              "floor (Set floor in the Rift tab).")
+              "riftlinux-runtime) measures every sensor again: start it with the headset lying still where every "
+              "sensor sees it, and leave it there for a few seconds, until the measuring notice goes away. Then "
+              "check the floor (Set floor in the Rift tab).")
     else:
         print("No saved sensor placement: the next start measures the sensors anyway.")
     return 0
@@ -4533,6 +4996,119 @@ def cmd_pair(p, opts):
     return 0
 
 
+def cmd_report(p, opts):
+    """One file to attach to an issue: the system, this tool's check, the USB devices and their errors, SteamVR's
+    version and the driver's log lines, RiftLinux's settings and what it measured and learned."""
+    import contextlib
+    import glob
+    import io
+    import platform
+
+    def run(cmd, limit=None):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.SubprocessError):
+            return "(not available)\n"
+        lines = out.splitlines()
+        if limit is not None and len(lines) > limit:
+            lines = lines[-limit:]
+        return "\n".join(lines) + "\n" if lines else "(nothing)\n"
+
+    def text(path, limit=None):
+        try:
+            with open(path, errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return "(not there)\n"
+        if limit is not None and len(lines) > limit:
+            lines = lines[-limit:]
+        return "\n".join(lines) + "\n"
+
+    out = []
+    out.append(f"RiftLinux report, {datetime.datetime.now().isoformat(timespec='seconds')}\n")
+    out.append("It holds your headset's, sensors' and controllers' serial numbers; no passwords or account details.\n")
+
+    out.append("\n== Package\n")
+    for cmd in (["dpkg-query", "-W", "riftlinux"], ["pacman", "-Q", "riftlinux", "riftlinux-bin"],
+                ["rpm", "-q", "riftlinux"]):
+        if shutil.which(cmd[0]):
+            out.append(run(cmd))
+    out.append(f"driver in use: {p.package}\n")
+
+    out.append("\n== System\n")
+    rel = text("/etc/os-release")
+    out.append(next((l for l in rel.splitlines() if l.startswith("PRETTY_NAME=")), "PRETTY_NAME unknown") + "\n")
+    out.append(f"kernel {platform.release()}; session {os.environ.get('XDG_SESSION_TYPE', '?')}, "
+               f"desktop {os.environ.get('XDG_CURRENT_DESKTOP', '?')}\n")
+    cpu = next((l.split(":", 1)[1].strip() for l in text("/proc/cpuinfo").splitlines() if l.startswith("model name")),
+               "?")
+    out.append(f"CPU {cpu}\n")
+    if shutil.which("lspci"):
+        out.append(run(["sh", "-c", "lspci -nnk | grep -A3 -E 'VGA|3D|Display'"]))
+    nv = text("/sys/module/nvidia/version").strip()
+    if not nv.startswith("("):
+        out.append(f"NVIDIA driver {nv}\n")
+    if shutil.which("vulkaninfo"):
+        procs = own_processes_by_exe()
+        if any(name in procs for name in ("monado-service", "vrserver", "vrcompositor")):
+            # vulkaninfo asks the GPU driver for its display list; on NVIDIA every such query holds the driver's display
+            # lock (about 80 ms) and the headset shows the same picture meanwhile. Not while a VR session runs.
+            out.append("vulkaninfo skipped: a VR session is running (it would pause the headset's picture)\n")
+        else:
+            out.append(run(["sh", "-c", "vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverName|driverInfo|apiVersion'"]))
+
+    out.append("\n== riftlinux-setup check\n")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        report([c(p, opts) for c in CHECKS], False)
+    out.append(buf.getvalue())
+
+    out.append("\n== USB (the Rift is 2833:xxxx)\n")
+    if shutil.which("lsusb"):
+        out.append(run(["lsusb", "-d", "2833:"]))
+        out.append(run(["lsusb", "-t"]))
+    if shutil.which("journalctl"):
+        out.append("-- kernel USB messages since boot (last 120):\n")
+        out.append(run(["sh", "-c", "journalctl -k -b --no-pager -o short-monotonic 2>/dev/null | "
+                        "grep -iE 'usb|xhci|uvc|hid' | grep -viE 'input:|hid-generic.*keyboard'"], 120))
+
+    out.append("\n== SteamVR\n")
+    for root in Paths.steam_roots():
+        for acf in glob.glob(os.path.join(root, "steamapps", "appmanifest_250820.acf")):
+            build = next((l.split('"')[3] for l in text(acf).splitlines() if '"buildid"' in l), "?")
+            out.append(f"{acf}: build {build}\n")
+        for name in ("vrserver.previous.txt", "vrserver.txt"):
+            log = os.path.join(root, "logs", name)
+            if os.path.exists(log):
+                lines = [l for l in text(log).splitlines() if "monado" in l or "Error" in l or "rror:" in l]
+                out.append(f"-- {log}: the driver's lines and errors (last 1500)\n")
+                out.append("\n".join(lines[-1500:]) + "\n")
+
+    notices_log = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "riftlinux",
+                               "notices.log")
+    out.append(f"-- {notices_log} (the Rift tab and the notices, last 400 lines)\n" + text(notices_log, 400))
+    runtime_log = os.path.join(os.path.dirname(notices_log), "runtime.log")
+    out.append("\n== RiftLinux's runtime (Rift Home and OpenXR applications without SteamVR)\n")
+    out.append(f"-- {runtime_log} (last 3000 lines)\n" + text(runtime_log, 3000))
+    out.append("\n== RiftLinux settings and what it measured\n")
+    out.append(f"-- {p.settings}\n" + text(p.settings))
+    cdir = os.path.dirname(p.rig)
+    for f in sorted(glob.glob(os.path.join(cdir, "*.json"))):
+        out.append(f"-- {f}\n" + text(f))
+    for f in sorted(glob.glob(os.path.join(XDG_CONFIG, "monado", "rift", "wear_*.json"))):
+        out.append(f"-- {f}\n" + text(f))
+    out.append("-- OpenXR runtime\n")
+    for f in sorted(glob.glob(os.path.join(XDG_CONFIG, "openxr", "1", "active_runtime*.json"))):
+        out.append(f"{f} -> {os.path.realpath(f)}\n")
+    out.append(f"-- {p.openvrpaths}\n" + text(p.openvrpaths))
+
+    path = os.path.join(HOME, f"riftlinux-report-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}.txt")
+    with open(path, "w") as f:
+        f.write("".join(out))
+    print(f"Report written: {path}\nAttach it to your issue on GitHub (it holds serial numbers, nothing else private).")
+    return 0
+
+
 def main():
     here = os.path.dirname(os.path.realpath(__file__))
     if not os.path.exists(os.path.join(here, "driver.vrdrivermanifest")):
@@ -4567,15 +5143,23 @@ def main():
     rg = sub.add_parser("register")
     rg.add_argument("--quiet", action="store_true")
     sub.add_parser("recalibrate")
+    sub.add_parser("report", help="one file with everything needed for an issue report")
+    bd = sub.add_parser("boundary", help="the boundary drawn in the Rift tab: status, or clear it")
+    bd.add_argument("action", nargs="?", choices=["status", "clear"], default="status")
     rc = sub.add_parser("record")
     rc.add_argument("mode", choices=["on", "off", "status"])
+    xz = sub.add_parser("xrizer")
+    xz.add_argument("value", nargs="?", default="status")
     au = sub.add_parser("autostart")
-    au.add_argument("mode", choices=["on", "off", "status", "trigger", "quit-unused", "driver-check"])
+    au.add_argument("mode", choices=["on", "off", "status", "trigger", "quit-unused", "driver-check", "target"])
     au.add_argument("value", nargs="?")
+    au.add_argument("command", nargs="?", help="for target app: the command to start")
     ca = sub.add_parser("controller-alignment")
     ca.add_argument("mode", choices=["status", "on", "off", "forget"])
     ct = sub.add_parser("controller-tracking")
     ct.add_argument("mode", choices=["current", "0.1.4", "status"])
+    dt = sub.add_parser("detector")
+    dt.add_argument("mode", choices=["v2", "original", "status"])
     cc2 = sub.add_parser("controller-coast")
     cc2.add_argument("value", help="milliseconds (150 to 2000) or status")
     cs = sub.add_parser("controller-sleep")
@@ -4586,12 +5170,15 @@ def main():
     gm.add_argument("mode", choices=["close", "keep", "status"])
     bb = sub.add_parser("backdrop-blur")
     bb.add_argument("mode", choices=["on", "off", "status"])
+    rt = sub.add_parser("refresh-timing")
+    rt.add_argument("mode", choices=["flips", "events", "status"])
     lv = sub.add_parser("lsfg-vk")
     lv.add_argument("mode", choices=["off", "on", "status"])
     ip = sub.add_parser("ipd")
-    ip.add_argument("value", help="millimetres (50 to 80), auto, status or test")
+    ip.add_argument("value", help="millimetres (50 to 80), auto, status, test, or filter on|off")
+    ip.add_argument("extra", nargs="?", help="for filter: on, off or status")
     ws = sub.add_parser("wear-sensor")
-    ws.add_argument("mode", choices=["on", "off", "status", "test", "levels", "motion"])
+    ws.add_argument("mode", choices=["on", "off", "status", "test", "levels", "motion", "learn"])
     ws.add_argument("values", nargs="*")
     do = sub.add_parser("display-off")
     do.add_argument("when")
@@ -4621,18 +5208,26 @@ def main():
         return cmd_register(p, opts)
     if opts.cmd == "nvidia-vrr":
         return cmd_nvidia_vrr(p, opts)
+    if opts.cmd == "boundary":
+        return cmd_boundary(p, opts)
+    if opts.cmd == "report":
+        return cmd_report(p, opts)
     if opts.cmd == "recalibrate":
         return cmd_recalibrate(p, opts)
     if opts.cmd == "pair":
         return cmd_pair(p, opts)
     if opts.cmd == "record":
         return cmd_record(p, opts)
+    if opts.cmd == "xrizer":
+        return cmd_xrizer(p, opts)
     if opts.cmd == "autostart":
         return cmd_autostart(p, opts)
     if opts.cmd == "controller-alignment":
         return cmd_controller_alignment(p, opts)
     if opts.cmd == "controller-tracking":
         return cmd_controller_tracking(p, opts)
+    if opts.cmd == "detector":
+        return cmd_detector(p, opts)
     if opts.cmd == "controller-coast":
         return cmd_controller_coast(p, opts)
     if opts.cmd == "controller-sleep":
@@ -4643,6 +5238,8 @@ def main():
         return cmd_game_menu(p, opts)
     if opts.cmd == "backdrop-blur":
         return cmd_backdrop_blur(p, opts)
+    if opts.cmd == "refresh-timing":
+        return cmd_refresh_timing(p, opts)
     if opts.cmd == "lsfg-vk":
         return cmd_lsfg_vk(p, opts)
     if opts.cmd == "ipd":

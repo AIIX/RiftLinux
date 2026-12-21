@@ -94,6 +94,9 @@ struct DeviceObservation
 	//! 3D model correspondences
 	std::array<xrt_vec3, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> points3d;
 
+	//! How much less sure each point's blob centre is than kBlobPositionSigmaPixels (1: as sure).
+	std::array<float, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> sigma_scale;
+
 	uint32_t num_points;
 };
 
@@ -581,6 +584,12 @@ public: // Fields
 	 */
 	std::atomic<bool> waiting_on_imu{false};
 
+	//! Per camera of each mosaic, the last exposure it finished without finding this device (pushCameraAbsent).
+	std::array<std::array<timepoint_ns, XRT_TRACKING_MAX_CAMS>, XRT_CONSTELLATION_MAX_TRACKING_MOSAICS>
+	    camera_absent_ns{};
+	//! Set with the thread's lock by pushCameraAbsent, cleared as the thread takes it up: until then not idle.
+	bool absent_wake_pending{false};
+
 	/*!
 	 * Set by @ref requestReset from a camera thread, acted on by the fusion thread before the next camera sample.
 	 */
@@ -598,12 +607,6 @@ public: // Fields
 	//! The active Ceres problem.
 	struct SensorFusionProblem *problem{nullptr};
 
-#ifdef XRT_FEATURE_RERUN
-	/*!
-	 * Rerun logging, null unless enabled.
-	 */
-	std::unique_ptr<struct RerunContext> rerun_context{nullptr};
-#endif
 
 	/*!
 	 * The window as it stood for the most recent solve, kept alive between the build and the solve.
@@ -720,6 +723,13 @@ public: // Methods
 	 */
 	void
 	requestReset();
+
+	/*!
+	 * A camera has finished with an exposure and did not find this device in it. A solve that waits for the rest of
+	 * that exposure (the exposure wait) need not wait for this camera.
+	 */
+	void
+	pushCameraAbsent(uint32_t mosaic_idx, uint32_t camera_idx, timepoint_ns timestamp_ns);
 
 	/*!
 	 * Pushes an IMU sample for this particular device, IMU samples should be in OpenXR coordinate space. IMU biases

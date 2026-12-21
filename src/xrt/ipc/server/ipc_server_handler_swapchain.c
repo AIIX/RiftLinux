@@ -11,6 +11,9 @@
  */
 
 #include "util/u_misc.h"
+#include "os/os_time.h"
+#include "util/u_time.h"
+#include "util/u_logging.h"
 #include "util/u_trace_marker.h"
 
 #include "server/ipc_server.h"
@@ -103,7 +106,14 @@ ipc_handle_swapchain_create(volatile struct ipc_client_state *ics,
 
 	// Create the swapchain
 	struct xrt_swapchain *xsc = NULL; // Has to be NULL.
+	const int64_t t0_ns = (int64_t)os_monotonic_get_ns();
 	xret = xrt_comp_create_swapchain(ics->xc, info, &xsc);
+	// RiftLinux: the application waits for this (its frame thread, usually); slow ones said.
+	const int64_t took_ns = (int64_t)os_monotonic_get_ns() - t0_ns;
+	if (took_ns > 5 * U_TIME_1MS_IN_NS) {
+		IPC_INFO(ics->server, "Swapchain %ux%u made in %.1f ms", info->width, info->height,
+		         (double)took_ns / 1e6);
+	}
 	if (xret != XRT_SUCCESS) {
 		if (xret == XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED) {
 			IPC_WARN(ics->server,
@@ -254,8 +264,13 @@ ipc_handle_swapchain_destroy(volatile struct ipc_client_state *ics, uint32_t id)
 	ics->swapchain_count--;
 
 	// Drop our reference, does NULL checking. Cast away volatile.
+	const int64_t t0_ns = (int64_t)os_monotonic_get_ns();
 	xrt_swapchain_reference((struct xrt_swapchain **)&ics->xscs[id], NULL);
 	ics->swapchain_data[id].active = false;
+	const int64_t took_ns = (int64_t)os_monotonic_get_ns() - t0_ns;
+	if (took_ns > 5 * U_TIME_1MS_IN_NS) {
+		IPC_INFO(ics->server, "Swapchain %u destroyed in %.1f ms", id, (double)took_ns / 1e6);
+	}
 
 	return XRT_SUCCESS;
 }

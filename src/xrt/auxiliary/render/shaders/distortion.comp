@@ -32,6 +32,9 @@ layout(set = 0, binding = 5, std430) buffer restrict HdrStats
 {
 	uint bins[];
 } hdr_stats;
+// The same counts per workgroup first (RiftLinux, as in layer.comp): the fast path's one slot, 32 bins, added to the
+// frame's once per workgroup; integer sums do not depend on their order.
+shared uint rl_hdr_bins[32];
 // Panel calibration (RiftLinux, render_mura.c): response knots (levels 12, 25, 35, 90) per eye and colour, layer
 // eye * 3 + colour, 54 x 60, decoded floats; per-pixel maps per eye (layer), 1080 x 1200, bytes as stored. Read with
 // texelFetch only (no filtering across eyes, colours or texels).
@@ -341,7 +344,8 @@ float lanczos2(float t)
 	return 2.0 * sin(a) * sin(a * 0.5) / (a * a);
 }
 
-void main()
+// One panel pixel (main below adds the workgroup's HDR bins around it).
+void rl_distortion_pixel()
 {
 	uint ix = gl_GlobalInvocationID.x;
 	uint iy = gl_GlobalInvocationID.y;
@@ -480,7 +484,7 @@ void main()
 			float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
 			if (k == 1 && inside && slot >= 0 && y > 1.0) {
 				uint bin = uint(min(floor(log2(y) * 4.0), 27.0));
-				atomicAdd(hdr_stats.bins[uint(slot) * 32u + bin], 1u);
+				atomicAdd(rl_hdr_bins[bin], 1u);
 			}
 		}
 		taps[k] = auto_hdr_layer(c, ubo.post2, ubo.hdr_source, ubo.hdr_range);
@@ -519,4 +523,33 @@ void main()
 	colour.rgb = dither(colour.rgb, pixel, ubo.post0.x, ubo.post0.w);
 
 	imageStore(target, pixel, colour);
+}
+
+void main()
+{
+	// The HDR bins (RiftLinux): only when the fast path's layer is HDR and measured; the same for the whole dispatch,
+	// so every invocation reaches both barriers.
+	int hdr_slot = int(ubo.hdr_range.w) - 1;
+	bool hdr_counting = ubo.hdr_source.x > 0.5 && hdr_slot >= 0;
+	uint group_size = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+	if (hdr_counting) {
+		for (uint i = gl_LocalInvocationIndex; i < 32u; i += group_size) {
+			rl_hdr_bins[i] = 0u;
+		}
+		memoryBarrierShared();
+		barrier();
+	}
+
+	rl_distortion_pixel();
+
+	if (hdr_counting) {
+		memoryBarrierShared();
+		barrier();
+		for (uint i = gl_LocalInvocationIndex; i < 32u; i += group_size) {
+			uint n = rl_hdr_bins[i];
+			if (n != 0u) {
+				atomicAdd(hdr_stats.bins[uint(hdr_slot) * 32u + i], n);
+			}
+		}
+	}
 }

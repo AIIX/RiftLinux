@@ -11,6 +11,10 @@
 # With --gamepad the Touch controllers are also a gamepad for desktop programs while it runs (Plasma Bigscreen and
 # others through SDL); without it, none appears.
 # Usage: riftlinux-runtime [--gamepad] [--stop | --status]
+# Started from a game's launch options in Steam, everything here inherits Steam's overlay (LD_PRELOAD), and every small
+# program these scripts start loads it first: the runtime's status check took ten seconds instead of a sixth of one, and
+# a game waited most of a minute for its runtime. The runtime never runs with it.
+unset LD_PRELOAD
 D=${RIFTLINUX_NATIVE_DIR:-/usr/lib/riftlinux/native}
 # The way the kernel names the running program (it is found by that name): no doubled or trailing slashes, links followed.
 D=$(readlink -f "$D" 2>/dev/null || echo "$D")
@@ -29,9 +33,19 @@ say() {
 }
 
 # By the program each process runs: SteamVR's server renames itself ("1234: vrstar"), its name is no guide.
+# A program given a capability (the runtime, for the graphics card's realtime priority) hides that link from other
+# processes, and one replaced by an update while it runs reads "... (deleted)": for those its name and command line say.
 pid_of() {
+	n=$(basename "$1" | cut -c1-15)
 	for p in /proc/[0-9]*; do
-		[ "$(readlink "$p/exe" 2>/dev/null)" = "$1" ] && { echo "${p#/proc/}"; return 0; }
+		e=$(readlink "$p/exe" 2>/dev/null)
+		[ "$e" = "$1" ] && { echo "${p#/proc/}"; return 0; }
+		if [ -z "$e" ] || [ "$e" = "$1 (deleted)" ]; then
+			c=
+			{ read -r c <"$p/comm"; } 2>/dev/null
+			[ "$c" = "$n" ] || continue
+			[ "$(tr '\0' '\n' <"$p/cmdline" 2>/dev/null | head -n 1)" = "$1" ] && { echo "${p#/proc/}"; return 0; }
+		fi
 	done
 	return 1
 }
@@ -153,7 +167,9 @@ while kill -0 "$P" 2>/dev/null; do
 	wait "$P"
 	RC=$?
 done
-if [ "$RC" -eq 0 ]; then
+# Stopped by a signal (130 SIGINT, 143 SIGTERM: riftlinux-run once its application ended, the app menu's Stop, Steam's
+# Stop for a game started with riftlinux-run in its launch options, Ctrl+C) is a stop asked for, not an error.
+if [ "$RC" -eq 0 ] || [ "$RC" -eq 130 ] || [ "$RC" -eq 143 ]; then
 	say "Stopped."
 else
 	# The service's first error of this run says why.

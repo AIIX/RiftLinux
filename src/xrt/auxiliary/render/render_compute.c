@@ -1118,19 +1118,37 @@ render_compute_begin(struct render_compute *render)
 	    &begin_info);               //
 	VK_CHK_WITH_RET(ret, "vkBeginCommandBuffer", false);
 
-	vk->vkCmdResetQueryPool(   //
-	    render->r->cmd,        //
-	    render->r->query_pool, //
-	    0,                     // firstQuery
-	    2);                    // queryCount
+	vk->vkCmdResetQueryPool(     //
+	    render->r->cmd,          //
+	    render->r->query_pool,   //
+	    0,                       // firstQuery
+	    RENDER_TIMESTAMP_COUNT); // queryCount
 
 	vk->vkCmdWriteTimestamp(               //
 	    render->r->cmd,                    //
 	    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, // pipelineStage
 	    render->r->query_pool,             //
-	    0);                                // query
+	    RENDER_TIMESTAMP_START);           // query
+	render->r->timestamps_written = 1u << RENDER_TIMESTAMP_START;
+	render->r->frame_backdrop = false;
 
 	return true;
+}
+
+void
+render_compute_write_timestamp(struct render_compute *render, uint32_t index)
+{
+	struct vk_bundle *vk = vk_from_render(render);
+	if (index >= RENDER_TIMESTAMP_COUNT) {
+		return;
+	}
+
+	vk->vkCmdWriteTimestamp(                  //
+	    render->r->cmd,                       //
+	    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, // pipelineStage: once everything before it has finished
+	    render->r->query_pool,                //
+	    index);                               // query
+	render->r->timestamps_written |= 1u << index;
 }
 
 bool
@@ -1143,7 +1161,8 @@ render_compute_end(struct render_compute *render)
 	    render->r->cmd,                       //
 	    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, // pipelineStage
 	    render->r->query_pool,                //
-	    1);                                   // query
+	    RENDER_TIMESTAMP_END);                // query
+	render->r->timestamps_written |= 1u << RENDER_TIMESTAMP_END;
 
 	ret = vk->vkEndCommandBuffer(render->r->cmd);
 	VK_CHK_WITH_RET(ret, "vkEndCommandBuffer", false);

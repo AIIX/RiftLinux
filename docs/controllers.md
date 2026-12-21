@@ -2,13 +2,14 @@
 SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
 SPDX-License-Identifier: CC-BY-4.0
 -->
-<!-- description: Oculus Touch controllers on Linux: pairing without Windows, buttons and finger poses in SteamVR, batteries and haptics, with RiftLinux. -->
+<!-- description: Oculus Touch controllers on Linux: pairing without Windows, tracking, buttons and finger poses in SteamVR, Rift Home and OpenXR apps, batteries and haptics, with RiftLinux. -->
 
 # Oculus Touch controllers on Linux: pairing, buttons and batteries
 
 RiftLinux tracks both **Oculus Touch** controllers optically from every sensor, fused with each controller's own
-motion sensors, and hands SteamVR and OpenXR applications the same inputs and poses the Oculus driver gives them on
-Windows. Pairing works on Linux too; no Windows or Oculus app is needed.
+motion sensors, and hands SteamVR, Rift Home and OpenXR applications the same inputs and poses the Oculus driver
+gives them on Windows. A controller put down and picked up again, after a minute or after an hour, tracks the moment
+you pick it up. Pairing works on Linux too; no Windows or Oculus app is needed.
 
 ## Pairing a controller (no Windows needed)
 

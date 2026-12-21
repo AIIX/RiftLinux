@@ -2,7 +2,7 @@
 SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
 SPDX-License-Identifier: CC-BY-4.0
 -->
-<!-- description: The Oculus button menu on Linux: headphone volume, microphone, floor, Auto-HDR, motion smoothing, sensor status and performance numbers. -->
+<!-- description: The Oculus button menu on Linux, in SteamVR and in Rift Home: headphone volume, microphone, floor, Auto-HDR, motion smoothing, boundary, sensor status and performance numbers. -->
 
 # The Rift tab: the Oculus button menu on Linux
 
@@ -17,7 +17,7 @@ and sensors. Changes apply at once and are kept.
 
 - **Press** the right Oculus button: the Rift tab opens. Pressed again, the dashboard closes.
 - **Hold it for a second:** the view is recentred on where you look.
-- The **left menu button** opens SteamVR's dashboard as usual (SteamVR's own button).
+- In SteamVR, the **left menu button** opens SteamVR's dashboard as usual (SteamVR's own button).
 
 Point at a control with either controller and use the trigger. A switch or button acts when you let go of the trigger
 on the same control you pressed it on, so a press that slides off does nothing. A slider moves only while you hold its
@@ -73,6 +73,18 @@ knob; the thumbstick does not change anything.
 - **Display:** what shows the picture: *Direct mode, Wayland*, *Direct mode, X11*, *SteamVR's compositor*, or
   *RiftLinux runtime*.
 
+**Boundary** (in SteamVR)
+- **Draw your boundary:** the dashboard closes; point a controller at the floor (a ring shows where it points), hold
+  the trigger and trace the edge of your play space, from where you stand or sit. The line is drawn on the floor as you
+  trace; let go of the trigger to finish. It has to cover at least 1.5 square metres, not cross itself, and go around where you stand (if
+  not, hold the Oculus button to recentre inside your space and draw again). Its walls appear when you come near
+  them, and it is saved for next time.
+- **Stationary boundary:** a 1.5 m square around where you stand, for playing in one place.
+- **Remove the boundary:** no walls; games get a standing space of 2 x 2 m.
+
+Without a boundary SteamVR has a standing room of 2 x 2 m with no walls shown. SteamVR's own Room Setup works too.
+`riftlinux-setup boundary` shows what is set.
+
 **Display** (in SteamVR)
 - **Direct mode:** RiftLinux's own compositor, for Auto-HDR, HDR and motion smoothing. Off: SteamVR's compositor.
   Takes effect when SteamVR starts again; the tab says so.
@@ -98,6 +110,7 @@ Short panels appear in front of you when something happens, and the ones about t
 | No controllers found yet | A controller never reported: press a button on it, or check its battery |
 | Real-time priority refused / RealtimeKit is not installed | Steam was started from a remote login, or RealtimeKit is missing |
 | IPD 63.5 mm (lower right) | The distance between your eyes changes: the headset's slider moves, or it is set by hand |
+| SteamVR wasn't started / Rift Home wasn't started | The headset was put on while the other one uses it; says how to switch |
 | The picture may tear | NVIDIA on Wayland with a VRR monitor (shown with drivers before 615; [Troubleshooting](troubleshooting.md)) |
 
 Each kind can be switched off in `~/.config/riftlinux/settings.json` (`notices.*`, see the README's

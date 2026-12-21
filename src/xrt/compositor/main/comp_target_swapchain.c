@@ -51,6 +51,16 @@
 DEBUG_GET_ONCE_NUM_OPTION(preferred_at_least_image_count, "XRT_COMPOSITOR_PREFERRED_IMAGE_COUNT", 2)
 DEBUG_GET_ONCE_BOOL_OPTION(use_present_wait, "XRT_COMPOSITOR_USE_PRESENT_WAIT", false)
 DEBUG_GET_ONCE_BOOL_OPTION(use_display_timing, "XRT_COMPOSITOR_USE_DISPLAY_TIMING", true)
+/*
+ * RiftLinux: direct mode learns the display's refresh from a display event registered every frame
+ * (vkRegisterDisplayEventEXT on its own thread). On NVIDIA every registration allocates and frees a driver object
+ * under the driver's main lock; when another program holds that lock (allocating, freeing, ending without clean-up)
+ * the registration waits 15-70 ms and our frame waits behind it, and its late refresh times pulled the pacing off the
+ * real refresh. Off (the default): the refresh is taken from when the driver hands back an image after a flip, which
+ * direct mode waits for every frame anyway. On: the display event every frame, as before (settings.json
+ * display.vblank_events, riftlinux-setup refresh-timing events).
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(vblank_events, "XRT_COMPOSITOR_VBLANK_EVENTS", false)
 
 static inline struct vk_bundle *
 get_vk(struct comp_target_swapchain *cts)
@@ -438,6 +448,57 @@ do_update_timings_vblank_thread(struct comp_target_swapchain *cts)
 
 	if (last_vblank_ns) {
 		u_pc_update_vblank_from_display_control(cts->upc, last_vblank_ns);
+	}
+}
+
+/*!
+ * RiftLinux: the display's refresh from when the driver handed back an image (direct mode waits there until the
+ * previous frame has flipped). A wake-up can only come late: the refresh at or before it (0.5 ms allowance) is the
+ * expected one; a wake-up up to 1.5 ms after it moves the refresh a quarter of the way towards it (wake-up jitter
+ * averages out); a later one keeps the expected refresh; 30 of those in a row mean the refresh really moved (a new
+ * mode, a lost flip) and the wake-up is taken as it is.
+ */
+static void
+take_refresh_from_acquire(struct comp_target_swapchain *cts, int64_t now_ns)
+{
+	const int64_t period_ns = cts->base.c->frame_interval_ns;
+	const int64_t early_ns = U_TIME_HALF_MS_IN_NS;
+	const int64_t late_ns = 3 * U_TIME_HALF_MS_IN_NS;
+	int64_t take_ns = now_ns;
+
+	if (cts->vblank_from_acquire.last_ns != 0 && period_ns > 0 && now_ns > cts->vblank_from_acquire.last_ns) {
+		const int64_t since_ns = now_ns - cts->vblank_from_acquire.last_ns;
+		const int64_t n = (since_ns + early_ns) / period_ns;
+		const int64_t expected_ns = cts->vblank_from_acquire.last_ns + n * period_ns;
+		const int64_t error_ns = now_ns - expected_ns;
+		if (n >= 1 && error_ns <= late_ns) {
+			take_ns = expected_ns + error_ns / 4;
+			cts->vblank_from_acquire.late_in_a_row = 0;
+		} else if (++cts->vblank_from_acquire.late_in_a_row >= 30) {
+			cts->vblank_from_acquire.resyncs++;
+			cts->vblank_from_acquire.late_in_a_row = 0;
+		} else {
+			take_ns = n >= 1 ? expected_ns : cts->vblank_from_acquire.last_ns;
+			cts->vblank_from_acquire.kept_on_grid++;
+		}
+	}
+
+	cts->vblank_from_acquire.last_ns = take_ns;
+	cts->vblank_from_acquire.taken++;
+	u_pc_update_vblank_from_display_control(cts->upc, take_ns);
+
+	if (now_ns - cts->vblank_from_acquire.log_ns >= 10LL * U_TIME_1S_IN_NS) {
+		if (cts->vblank_from_acquire.log_ns != 0) {
+			COMP_INFO(cts->base.c,
+			          "Display refresh from the flips: %u taken, %u late wake-ups kept on the refresh grid, "
+			          "%u re-syncs",
+			          cts->vblank_from_acquire.taken, cts->vblank_from_acquire.kept_on_grid,
+			          cts->vblank_from_acquire.resyncs);
+		}
+		cts->vblank_from_acquire.log_ns = now_ns;
+		cts->vblank_from_acquire.taken = 0;
+		cts->vblank_from_acquire.kept_on_grid = 0;
+		cts->vblank_from_acquire.resyncs = 0;
 	}
 }
 
@@ -924,7 +985,14 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 		COMP_ERROR(ct->c, "Failed to query surface counter capabilities");
 	}
 
-	if (vk->has_EXT_display_control && cts->display != VK_NULL_HANDLE) {
+	if (cts->display != VK_NULL_HANDLE && !debug_get_bool_option_vblank_events()) {
+		if (!cts->vblank_from_acquire.enabled) {
+			COMP_INFO(ct->c, "Display refresh taken from the flips (no display event every frame).");
+		}
+		cts->vblank_from_acquire.enabled = true;
+		cts->vblank_from_acquire.last_ns = 0;
+		cts->vblank_from_acquire.late_in_a_row = 0;
+	} else if (vk->has_EXT_display_control && cts->display != VK_NULL_HANDLE) {
 		if (cts->vblank.thread_running) {
 			// Already running.
 		} else if (create_vblank_event_thread(ct)) {
@@ -981,6 +1049,10 @@ comp_target_swapchain_acquire_next_image(struct comp_target *ct, uint32_t *out_i
 	    VK_NULL_HANDLE,                        // fence
 	    out_index);                            // pImageIndex
 	VK_CHK_AND_RET(ret, "vkAcquireNextImageKHR");
+
+	if (cts->vblank_from_acquire.enabled && cts->display != VK_NULL_HANDLE) {
+		take_refresh_from_acquire(cts, os_monotonic_get_ns());
+	}
 
 #ifdef VK_KHR_shared_presentable_image
 	if (is_shared_presentable) {

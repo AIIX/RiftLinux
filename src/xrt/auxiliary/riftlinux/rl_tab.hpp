@@ -227,6 +227,8 @@ struct TabInfo
 	bool app_running = false, app_closing = false;
 	//! Another application is connected that was shown before (the runtime's panel's Switch application).
 	bool other_app = false;
+	//! SteamVR's tab: a boundary is being drawn (its buttons take no press meanwhile).
+	bool boundary_drawing = false;
 
 	bool
 	operator==(const TabInfo &o) const
@@ -320,6 +322,10 @@ enum class Ctl
 	SwitchApp,
 	//! The runtime's own panel: asks the running application to quit (SteamVR's dashboard has its own Quit).
 	CloseApp,
+	//! SteamVR's boundary drawn in the headset (rl_boundary.hpp): trace it, a stationary one, or none.
+	BdDraw,
+	BdStationary,
+	BdClear,
 };
 
 struct RowSpec
@@ -330,14 +336,15 @@ struct RowSpec
 	const char *id;
 };
 
-constexpr const char *kCards[] = {"sound", "view", "picture", "motion", "button", "status", "display", "perf", "app"};
-constexpr int kCardCount = 9;
+constexpr const char *kCards[] = {"sound",   "view", "picture", "motion", "button",
+                                  "status",  "display", "perf", "app",    "boundary"};
+constexpr int kCardCount = 10;
 //! Each card's page (0 settings, 1 display and status) and column (0 left, 1 right); within a column, cards go top to
 //! bottom in this order.
-constexpr int kCardPage[kCardCount] = {0, 0, 0, 0, 0, 1, 1, 1, 0};
-constexpr int kCardColumn[kCardCount] = {0, 0, 1, 1, 0, 0, 1, 1, 1};
+constexpr int kCardPage[kCardCount] = {0, 0, 0, 0, 0, 1, 1, 1, 0, 1};
+constexpr int kCardColumn[kCardCount] = {0, 0, 1, 1, 0, 0, 1, 1, 1, 0};
 //! Cards whose settings are Monado's compositor's: greyed out without direct mode.
-constexpr bool kCardNeedsDirect[kCardCount] = {false, false, true, true, false, false, false, false, false};
+constexpr bool kCardNeedsDirect[kCardCount] = {false, false, true, true, false, false, false, false, false, false};
 constexpr RowSpec kRows[] = {
     {0, Ctl::Volume, Kind::Slider, "volume"},     {0, Ctl::Mic, Kind::Slider, "mic"},
     {1, Ctl::Floor, Kind::Button, "floor"},
@@ -356,6 +363,8 @@ constexpr RowSpec kRows[] = {
     {7, Ctl::PfAvg, Kind::Info, "pf-avg"},          {7, Ctl::PfSmooth, Kind::Info, "pf-smooth"},
     {7, Ctl::PfGpu, Kind::Info, "pf-gpu"},          {7, Ctl::PfDropped, Kind::Info, "pf-dropped"},
     {8, Ctl::SwitchApp, Kind::Button, "switchapp"}, {8, Ctl::CloseApp, Kind::Button, "closeapp"},
+    {9, Ctl::BdDraw, Kind::Button, "bd-draw"},      {9, Ctl::BdStationary, Kind::Button, "bd-stationary"},
+    {9, Ctl::BdClear, Kind::Button, "bd-clear"},
 };
 constexpr int kRowCount = sizeof(kRows) / sizeof(kRows[0]);
 
@@ -448,6 +457,8 @@ struct Pieces
 	Image runtime, restart_runtime;
 	//! The IPD notice's words (optional pieces: an older set lacks them).
 	Image ipd_name, mm;
+	//! The Boundary card's buttons (optional pieces: an older set lacks them).
+	Image bd_draw, bd_set, bd_remove;
 	Image card[kCardCount];
 	//! Each row's name (none for notes) and its explanation (none for status lines).
 	Image label[kRowCount], help[kRowCount];
@@ -487,6 +498,9 @@ struct Pieces
 		load_raw(dir + "/tab-restart-runtime.rgba", restart_runtime);
 		load_raw(dir + "/tab-word-ipd.rgba", ipd_name);
 		load_raw(dir + "/tab-word-mm.rgba", mm);
+		load_raw(dir + "/tab-btn-draw.rgba", bd_draw);
+		load_raw(dir + "/tab-btn-set.rgba", bd_set);
+		load_raw(dir + "/tab-btn-remove.rgba", bd_remove);
 		for (int r = 0; ok && r < kRowCount; r++) {
 			ok = (kRows[r].kind == Kind::Note || piece(std::string(kRows[r].id) + "-label", label[r])) &&
 			     (kRows[r].kind == Kind::Info || piece(std::string(kRows[r].id) + "-help", help[r]));
@@ -549,8 +563,10 @@ tab_layout(const Pieces &p, bool native = false)
 	for (int r = 0; r < kRowCount; r++) {
 		// The runtime counts the game's frames itself; GPU time and late frames are SteamVR's timings only. Closing
 		// the application is the runtime's: SteamVR's dashboard has its own Quit.
+		// The boundary is SteamVR's: not in the runtime's own panel.
 		L.hidden[r] = native ? (kRows[r].ctl == Ctl::DirectMode || kRows[r].ctl == Ctl::PfGpu ||
-		                        kRows[r].ctl == Ctl::PfDropped)
+		                        kRows[r].ctl == Ctl::PfDropped || kRows[r].ctl == Ctl::BdDraw ||
+		                        kRows[r].ctl == Ctl::BdStationary || kRows[r].ctl == Ctl::BdClear)
 		                     : (kRows[r].ctl == Ctl::CloseApp || kRows[r].ctl == Ctl::SwitchApp);
 	}
 	for (int c = 0; c < kCardCount; c++) {
@@ -929,6 +945,18 @@ draw_card(Image &img, const Pieces &p, const Layout &L, const TabState &s, int c
 			// Greyed with no application running, or while one is being closed.
 			const bool can = s.info.app_running && !s.info.app_closing;
 			draw_button(img, R.control, oy, p.close, can ? Rgba{120, 40, 36, 255} : Rgba{28, 30, 37, 255},
+			            can ? 1.0f : 0.3f);
+			break;
+		}
+		case Ctl::BdDraw:
+		case Ctl::BdStationary:
+		case Ctl::BdClear: {
+			// Greyed while a boundary is being drawn: they take no press then.
+			const Image &word = kRows[r].ctl == Ctl::BdDraw         ? p.bd_draw
+			                    : kRows[r].ctl == Ctl::BdStationary ? p.bd_set
+			                                                        : p.bd_remove;
+			const bool can = !s.info.boundary_drawing;
+			draw_button(img, R.control, oy, word, can ? Rgba{38, 42, 52, 255} : Rgba{28, 30, 37, 255},
 			            can ? 1.0f : 0.3f);
 			break;
 		}

@@ -10,9 +10,6 @@
 
 #pragma once
 
-// Included for XRT_FEATURE_RERUN, which the layout of RigCalibration depends on.
-#include "xrt/xrt_config_build.h"
-
 #include "os/os_threading.h"
 
 #include "util/u_var.h"
@@ -185,9 +182,6 @@ private: // Fields
 	 */
 	bool hold_imu_intrinsics{false};
 
-#ifdef XRT_FEATURE_RERUN
-	std::unique_ptr<struct RerunContext> rerun_context{nullptr};
-#endif
 
 	u_var_button u_var_button_begin_collecting_data{};
 	u_var_button u_var_button_end_collecting_data{};

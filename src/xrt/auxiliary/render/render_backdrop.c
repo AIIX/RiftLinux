@@ -7,12 +7,18 @@
  *
  * Used for a view only while one of its layers asks for it; otherwise nothing here runs or exists (everything is made
  * at the first use). For each blurred layer (the lowest RENDER_BACKDROP_MAX_BLURS of a view): a pre-pass composes the
- * layers under it at a quarter of the resolution (layer.comp's second build, four samples a pixel, linear light) into a
- * small image, two Gaussian passes (backdrop_blur.comp) blur it into that layer's blurred image, which is put in the
- * layer pass's source images; the view's layer pass then runs with the second build, which mixes each blurred image
- * under its layer by the layer's alpha. The view's other layers and every other view are composed as before.
+ * layers under it at a quarter of the resolution (layer.comp's pre-pass build, four samples a pixel, linear light) into
+ * a small image, two Gaussian passes (backdrop_blur.comp) blur it into that layer's blurred image, which is put in the
+ * layer pass's source images; the view's layer pass then runs with layer.comp's blur build, which mixes each blurred
+ * image under its layer by the layer's alpha. The view's other layers and every other view are composed as before.
  * The setting up (its pipelines take about a second to make) runs on a thread of its own from the first layer that
  * asks; until it is done such layers are shown without the blur, so the compositor never waits for it.
+ *
+ * Only what is read is made: the blurred image only where its layer can show (its layer culling rectangle, plus a texel
+ * for the filtered read), the first blur pass as far above and below as the second reads, the pre-pass as far around as
+ * both read. The blur clamps at the view's edges as before, so every pixel that is read is the same. The blurred layers
+ * are made one after the other, as before: a blurred layer under another is composed, blurred backdrop and all, into
+ * that one's pre-pass.
  */
 
 #include "render/render_interface.h"
@@ -27,6 +33,9 @@
 
 #include "backdrop_blur.comp.h"
 #include "layer_blur.comp.h"
+#include "layer_prepass.comp.h"
+#include "util/u_debug.h"
+#include "os/os_time.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -60,7 +69,23 @@ struct blur_push
 	int32_t dir[2];
 	float sigma;
 	int32_t radius;
+	int32_t origin[2];
 };
+
+//! layer.comp's BackdropPass push constants (std430: the ivec2 at 8).
+struct layer_push
+{
+	int32_t pass;
+	int32_t padding;
+	int32_t origin[2];
+};
+
+//! A part of a small image, [x0, x1) x [y0, y1).
+struct region
+{
+	int32_t x0, y0, x1, y1;
+};
+
 
 struct backdrop_image
 {
@@ -71,8 +96,8 @@ struct backdrop_image
 
 struct backdrop_view
 {
-	//! The pre-pass's small image, then the result of the first blur pass.
-	struct backdrop_image small[2];
+	//! Each blurred layer's pre-pass image, then the result of its first blur pass.
+	struct backdrop_image small[RENDER_BACKDROP_MAX_BLURS][2];
 	//! Each blurred layer's blurred backdrop.
 	struct backdrop_image blurred[RENDER_BACKDROP_MAX_BLURS];
 	struct render_buffer ubo;
@@ -99,6 +124,10 @@ struct render_backdrop
 	VkExtent2D small_extent;
 
 	VkShaderModule layer_module;
+	//! layer.comp's pre-pass build (RL_BACKDROP_PREPASS): the pre-passes; layer_module: the view's pass.
+	VkShaderModule prepass_module;
+	struct render_layer_pipeline_cache *prepass_cache;
+	VkPipeline prepass_pipeline[2]; // without and with timewarp
 	VkShaderModule blur_module;
 	VkDescriptorSetLayout layer_set_layout;
 	VkDescriptorSetLayout blur_set_layout;
@@ -201,7 +230,7 @@ setup(struct render_resources *r, struct render_backdrop *b, VkExtent2D small_ex
 	ret = vk->vkCreateDescriptorSetLayout(vk->device, &blur_layout_info, NULL, &b->blur_set_layout);
 	VK_CHK_WITH_RET(ret, "vkCreateDescriptorSetLayout (backdrop blur)", false);
 
-	ret = make_pipeline_layout(vk, b->layer_set_layout, sizeof(int32_t), &b->layer_pipeline_layout);
+	ret = make_pipeline_layout(vk, b->layer_set_layout, sizeof(struct layer_push), &b->layer_pipeline_layout);
 	VK_CHK_WITH_RET(ret, "vkCreatePipelineLayout (layer, backdrop blur)", false);
 	ret = make_pipeline_layout(vk, b->blur_set_layout, sizeof(struct blur_push), &b->blur_pipeline_layout);
 	VK_CHK_WITH_RET(ret, "vkCreatePipelineLayout (backdrop blur)", false);
@@ -229,6 +258,28 @@ setup(struct render_resources *r, struct render_backdrop *b, VkExtent2D small_ex
 	                                 &b->blur_pipeline);
 	VK_CHK_WITH_RET(ret, "vk_create_compute_pipeline (backdrop blur)", false);
 
+	// The pre-pass build, with the same layout and specialisations.
+	ret = make_module(vk, layer_prepass_comp, sizeof(layer_prepass_comp), &b->prepass_module);
+	VK_CHK_WITH_RET(ret, "vkCreateShaderModule (layer, backdrop pre-pass)", false);
+	xret = render_layer_pipeline_cache_create("render_backdrop pre-pass", &b->prepass_cache);
+	if (xret != XRT_SUCCESS) {
+		return false;
+	}
+	xret = render_layer_pipeline_cache_init(b->prepass_cache, b->prepass_module, b->layer_pipeline_layout,
+	                                        VK_NULL_HANDLE);
+	if (xret != XRT_SUCCESS) {
+		return false;
+	}
+	for (int timewarp = 0; timewarp < 2; timewarp++) {
+		const struct render_layer_spec spec =
+		    render_make_layer_spec(timewarp ? VK_TRUE : VK_FALSE, VK_TRUE, r->compute.layer.image_array_size,
+		                           RENDER_LAYER_DEFAULT_INSET_BLEND_EDGE);
+		xret = render_layer_pipeline_cache_get(b->prepass_cache, vk, &spec, &b->prepass_pipeline[timewarp]);
+		if (xret != XRT_SUCCESS) {
+			return false;
+		}
+	}
+
 	// Per view: the main pass's set and a pre-pass set per blur (layer pass layout), two blur sets per blur.
 	const uint32_t layer_sets = r->view_count * (1 + RENDER_BACKDROP_MAX_BLURS);
 	const uint32_t blur_sets = r->view_count * RENDER_BACKDROP_MAX_BLURS * 2;
@@ -250,11 +301,11 @@ setup(struct render_resources *r, struct render_backdrop *b, VkExtent2D small_ex
 	b->small_extent = small_extent;
 	for (uint32_t v = 0; v < r->view_count; v++) {
 		struct backdrop_view *bv = &b->views[v];
-		for (int i = 0; i < 2; i++) {
-			ret = make_image(vk, small_extent, &bv->small[i]);
-			VK_CHK_WITH_RET(ret, "backdrop blur image", false);
-		}
 		for (int i = 0; i < RENDER_BACKDROP_MAX_BLURS; i++) {
+			for (int k = 0; k < 2; k++) {
+				ret = make_image(vk, small_extent, &bv->small[i][k]);
+				VK_CHK_WITH_RET(ret, "backdrop blur image", false);
+			}
 			ret = make_image(vk, small_extent, &bv->blurred[i]);
 			VK_CHK_WITH_RET(ret, "backdrop blur image", false);
 		}
@@ -315,20 +366,32 @@ compute_barrier(struct vk_bundle *vk, VkCommandBuffer cmd)
 	                         &barrier, 0, NULL, 0, NULL);
 }
 
+//! Every image of a view, for the layout change and the clean-up.
+static uint32_t
+view_images(struct backdrop_view *bv, struct backdrop_image **out)
+{
+	uint32_t n = 0;
+	for (int i = 0; i < RENDER_BACKDROP_MAX_BLURS; i++) {
+		out[n++] = &bv->small[i][0];
+		out[n++] = &bv->small[i][1];
+		out[n++] = &bv->blurred[i];
+	}
+	return n;
+}
+
+#define VIEW_IMAGES_MAX (RENDER_BACKDROP_MAX_BLURS * 3)
+
 //! The small images into the general layout, once.
 static void
 images_to_general(struct render_resources *r, struct render_backdrop *b)
 {
 	struct vk_bundle *vk = r->vk;
-	VkImageMemoryBarrier barriers[XRT_MAX_VIEWS * (2 + RENDER_BACKDROP_MAX_BLURS)];
+	VkImageMemoryBarrier barriers[XRT_MAX_VIEWS * VIEW_IMAGES_MAX];
 	uint32_t n = 0;
 	for (uint32_t v = 0; v < r->view_count; v++) {
-		struct backdrop_view *bv = &b->views[v];
-		VkImage images[2 + RENDER_BACKDROP_MAX_BLURS] = {bv->small[0].image, bv->small[1].image};
-		for (int i = 0; i < RENDER_BACKDROP_MAX_BLURS; i++) {
-			images[2 + i] = bv->blurred[i].image;
-		}
-		for (int i = 0; i < 2 + RENDER_BACKDROP_MAX_BLURS; i++) {
+		struct backdrop_image *images[VIEW_IMAGES_MAX];
+		const uint32_t count = view_images(&b->views[v], images);
+		for (uint32_t i = 0; i < count; i++) {
 			barriers[n++] = (VkImageMemoryBarrier){
 			    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
 			    .srcAccessMask = 0,
@@ -337,7 +400,7 @@ images_to_general(struct render_resources *r, struct render_backdrop *b)
 			    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
 			    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 			    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			    .image = images[i],
+			    .image = images[i]->image,
 			    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
 			};
 		}
@@ -405,31 +468,86 @@ write_blur_set(struct render_resources *r, VkDescriptorSet set, VkImageView src,
 static void
 dispatch_layer_pass(struct render_resources *r,
                     struct render_backdrop *b,
+                    VkPipeline pipeline,
                     VkDescriptorSet set,
-                    bool do_timewarp,
                     int32_t pass,
-                    uint32_t w,
-                    uint32_t h)
+                    struct region part)
 {
 	struct vk_bundle *vk = r->vk;
-	vk->vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->layer_pipeline[do_timewarp ? 1 : 0]);
+	const struct layer_push push = {.pass = pass, .origin = {part.x0, part.y0}};
+	vk->vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 	vk->vkCmdBindDescriptorSets(r->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->layer_pipeline_layout, 0, 1, &set, 0,
 	                            NULL);
-	vk->vkCmdPushConstants(r->cmd, b->layer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pass), &pass);
-	vk->vkCmdDispatch(r->cmd, (w + 7) / 8, (h + 7) / 8, 1);
+	vk->vkCmdPushConstants(r->cmd, b->layer_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+	vk->vkCmdDispatch(r->cmd, (uint32_t)(part.x1 - part.x0 + 7) / 8, (uint32_t)(part.y1 - part.y0 + 7) / 8, 1);
 }
 
 static void
-dispatch_blur(struct render_resources *r, struct render_backdrop *b, VkDescriptorSet set, const struct blur_push *push)
+dispatch_blur(struct render_resources *r,
+              VkPipeline pipeline,
+              struct render_backdrop *b,
+              VkDescriptorSet set,
+              struct blur_push push,
+              struct region part)
 {
 	struct vk_bundle *vk = r->vk;
-	vk->vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->blur_pipeline);
+	push.origin[0] = part.x0;
+	push.origin[1] = part.y0;
+	vk->vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 	vk->vkCmdBindDescriptorSets(r->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b->blur_pipeline_layout, 0, 1, &set, 0,
 	                            NULL);
-	vk->vkCmdPushConstants(r->cmd, b->blur_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*push), push);
-	vk->vkCmdDispatch(r->cmd, ((uint32_t)push->size[0] + 7) / 8, ((uint32_t)push->size[1] + 7) / 8, 1);
+	vk->vkCmdPushConstants(r->cmd, b->blur_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+	vk->vkCmdDispatch(r->cmd, (uint32_t)(part.x1 - part.x0 + 7) / 8, (uint32_t)(part.y1 - part.y0 + 7) / 8, 1);
 }
 
+//! A part clamped to the image; may come out empty (x1 <= x0 or y1 <= y0).
+static struct region
+clamp_region(int32_t x0, int32_t y0, int32_t x1, int32_t y1, VkExtent2D e)
+{
+	struct region out = {
+	    MAX(x0, 0),
+	    MAX(y0, 0),
+	    MIN(x1, (int32_t)e.width),
+	    MIN(y1, (int32_t)e.height),
+	};
+	return out;
+}
+
+static bool
+region_empty(struct region part)
+{
+	return part.x1 <= part.x0 || part.y1 <= part.y0;
+}
+
+/*!
+ * What a blurred layer's chain has to make, in the small image's texels. The main pass reads the blurred image with a
+ * filtered (bilinear) sample at each pixel of the layer's rectangle: the texels floor(u * size - 0.5) and the next one,
+ * plus one more each side (@p out_blurred). The second (down) pass reads the first pass's rows @p radius above and
+ * below (@p out_across); the first (across) pass reads the pre-pass @p radius left and right of that
+ * (@p out_prepass). Both blur passes clamp at the image's edges, which these parts reach when they are near them.
+ */
+static void
+chain_regions(const float bounds[4],
+              VkExtent2D small,
+              int32_t radius,
+              struct region *out_blurred,
+              struct region *out_across,
+              struct region *out_prepass)
+{
+	const float u0 = fminf(fmaxf(bounds[0], 0.0f), 1.0f);
+	const float v0 = fminf(fmaxf(bounds[1], 0.0f), 1.0f);
+	const float u1 = fminf(fmaxf(bounds[2], 0.0f), 1.0f);
+	const float v1 = fminf(fmaxf(bounds[3], 0.0f), 1.0f);
+	const float w = (float)small.width;
+	const float h = (float)small.height;
+	const int32_t x0 = (int32_t)floorf(u0 * w - 0.5f) - 1;
+	const int32_t y0 = (int32_t)floorf(v0 * h - 0.5f) - 1;
+	const int32_t x1 = (int32_t)floorf(u1 * w - 0.5f) + 3;
+	const int32_t y1 = (int32_t)floorf(v1 * h - 0.5f) + 3;
+	*out_blurred = clamp_region(x0, y0, x1, y1, small);
+	*out_across = clamp_region(x0, y0 - radius, x1, y1 + radius, small);
+	*out_prepass = clamp_region(x0 - radius, y0 - radius, x1 + radius, y1 + radius, small);
+}
 
 /*
  *
@@ -515,35 +633,57 @@ render_backdrop_layers(struct render_compute *render,
 		u->blurs[i].tint[3] = requests[i].tint.a;
 	}
 
+	// Each blurred layer's blur and the parts its chain makes.
+	struct blur_push pushes[RENDER_BACKDROP_MAX_BLURS];
+	struct region blurred_part[RENDER_BACKDROP_MAX_BLURS];
+	struct region across_part[RENDER_BACKDROP_MAX_BLURS];
+	struct region prepass_part[RENDER_BACKDROP_MAX_BLURS];
 	for (uint32_t i = 0; i < count; i++) {
-		// What is under the layer, small; then across and down into its blurred backdrop.
-		write_layer_set(r, bv->prepass_sets[i], samplers, views, used_images, bv->small[0].view, ubo,
-		                bv->ubo.buffer);
-		write_blur_set(r, bv->blur_sets[i][0], bv->small[0].view, bv->small[1].view);
-		write_blur_set(r, bv->blur_sets[i][1], bv->small[1].view, bv->blurred[i].view);
-
-		compute_barrier(vk, r->cmd);
-		dispatch_layer_pass(r, b, bv->prepass_sets[i], do_timewarp, (int32_t)i, small.width, small.height);
-
 		const float sigma = fminf(requests[i].sigma_px / (float)DOWNSAMPLE, MAX_SIGMA_SMALL);
-		struct blur_push push = {
+		pushes[i] = (struct blur_push){
 		    .size = {(int32_t)small.width, (int32_t)small.height},
 		    .dir = {1, 0},
 		    .sigma = fmaxf(sigma, 0.5f),
 		    .radius = (int32_t)ceilf(3.0f * fmaxf(sigma, 0.5f)),
 		};
+		chain_regions(requests[i].bounds, small, pushes[i].radius, &blurred_part[i], &across_part[i],
+		              &prepass_part[i]);
+
+		write_layer_set(r, bv->prepass_sets[i], samplers, views, used_images, bv->small[i][0].view, ubo,
+		                bv->ubo.buffer);
+		write_blur_set(r, bv->blur_sets[i][0], bv->small[i][0].view, bv->small[i][1].view);
+		write_blur_set(r, bv->blur_sets[i][1], bv->small[i][1].view, bv->blurred[i].view);
+	}
+
+	/*
+	 * What is under each blurred layer, small, only where its chain reads; then across, then down. One blurred layer
+	 * after the other: a blurred layer under another is composed, with its own blurred backdrop, into that one's
+	 * pre-pass, so its blurred image has to be made first.
+	 */
+	for (uint32_t i = 0; i < count; i++) {
 		compute_barrier(vk, r->cmd);
-		dispatch_blur(r, b, bv->blur_sets[i][0], &push);
-		push.dir[0] = 0;
-		push.dir[1] = 1;
+		if (!region_empty(prepass_part[i])) {
+			dispatch_layer_pass(r, b, b->prepass_pipeline[do_timewarp ? 1 : 0], bv->prepass_sets[i], (int32_t)i,
+			                    prepass_part[i]);
+		}
 		compute_barrier(vk, r->cmd);
-		dispatch_blur(r, b, bv->blur_sets[i][1], &push);
+		if (!region_empty(across_part[i])) {
+			dispatch_blur(r, b->blur_pipeline, b, bv->blur_sets[i][0], pushes[i], across_part[i]);
+		}
+		compute_barrier(vk, r->cmd);
+		if (!region_empty(blurred_part[i])) {
+			struct blur_push push = pushes[i];
+			push.dir[0] = 0;
+			push.dir[1] = 1;
+			dispatch_blur(r, b->blur_pipeline, b, bv->blur_sets[i][1], push, blurred_part[i]);
+		}
 	}
 
 	// The view's layers, each blurred one over its blurred backdrop.
 	write_layer_set(r, bv->main_set, samplers, views, used_images, target_image_view, ubo, bv->ubo.buffer);
 	compute_barrier(vk, r->cmd);
-	dispatch_layer_pass(r, b, bv->main_set, do_timewarp, -1, view->w, view->h);
+	const struct region view_whole = {0, 0, (int32_t)view->w, (int32_t)view->h};
+	dispatch_layer_pass(r, b, b->layer_pipeline[do_timewarp ? 1 : 0], bv->main_set, -1, view_whole);
 	r->compute.layer.hdr_stats_pixels += (uint64_t)view->w * view->h;
 	return true;
 }
@@ -561,11 +701,9 @@ render_backdrop_fini(struct render_resources *r)
 	struct vk_bundle *vk = r->vk;
 	for (uint32_t v = 0; v < XRT_MAX_VIEWS; v++) {
 		struct backdrop_view *bv = &b->views[v];
-		struct backdrop_image *images[2 + RENDER_BACKDROP_MAX_BLURS] = {&bv->small[0], &bv->small[1]};
-		for (int i = 0; i < RENDER_BACKDROP_MAX_BLURS; i++) {
-			images[2 + i] = &bv->blurred[i];
-		}
-		for (int i = 0; i < 2 + RENDER_BACKDROP_MAX_BLURS; i++) {
+		struct backdrop_image *images[VIEW_IMAGES_MAX];
+		const uint32_t image_count = view_images(bv, images);
+		for (uint32_t i = 0; i < image_count; i++) {
 			D(ImageView, images[i]->view);
 			D(Image, images[i]->image);
 			DF(Memory, images[i]->memory);
@@ -576,6 +714,10 @@ render_backdrop_fini(struct render_resources *r)
 	}
 	D(DescriptorPool, b->pool);
 	D(Pipeline, b->blur_pipeline);
+	if (b->prepass_cache != NULL) {
+		render_layer_pipeline_cache_destroy(&b->prepass_cache, vk);
+	}
+	D(ShaderModule, b->prepass_module);
 	if (b->layer_cache != NULL) {
 		render_layer_pipeline_cache_destroy(&b->layer_cache, vk);
 	}

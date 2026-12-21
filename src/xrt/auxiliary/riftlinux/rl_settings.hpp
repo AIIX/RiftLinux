@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -242,6 +243,10 @@ set_bool(const char *section, const char *key, bool value)
  *    negative: never.
  *  - ipd_mm (millimetres, 50-80; absent or 0: the headset's slider): the distance between the eyes set by hand, for a
  *    headset whose slider's sensor does not report (u_notice_set_manual_ipd; the Rift tab changes it while running).
+ *  - ipd_filter (true/false, default true): the slider's own jitter learned and left out (false: every change of 0.1 mm
+ *    counts at once, as before 0.1.8).
+ *  - wear_learn (true/false, default true): a wear sensor that reads low on a face learns this headset's own limits
+ *    (false: the limits above only).
  * Returns what it set, for the log; empty when the section sets nothing.
  */
 inline std::string
@@ -259,6 +264,14 @@ headset_to_env(const cJSON *root)
 	it = item(root, "headset", "worn_by_motion");
 	if (cJSON_IsBool(it)) {
 		put("RIFT_WEAR_BY_MOTION", cJSON_IsTrue(it) ? "1" : "0", "worn_by_motion");
+	}
+	it = item(root, "headset", "ipd_filter");
+	if (cJSON_IsBool(it)) {
+		put("RIFT_IPD_FILTER", cJSON_IsTrue(it) ? "1" : "0", "ipd_filter");
+	}
+	it = item(root, "headset", "wear_learn");
+	if (cJSON_IsBool(it)) {
+		put("RIFT_WEAR_LEARN", cJSON_IsTrue(it) ? "1" : "0", "wear_learn");
 	}
 	it = item(root, "headset", "worn_by_motion_after_s");
 	if (cJSON_IsNumber(it)) {
@@ -320,6 +333,12 @@ headset_to_env(const cJSON *root)
 		put("CONSTELLATION_TRACKER_IMU_ALIGN_UNUSED_DEG", "4", "controllers.tracking");
 		put("CONSTELLATION_TRACKER_IMU_ALIGN_PROV_DEG", "8", "controllers.tracking");
 		put("RIFT_TOUCH_COAST_MS", "300", "controllers.tracking");
+	}
+	// The sensors' blob detector: "v2" ours (the default), "original" the one RiftLinux started from
+	// (RIFTLINUX_BLOB_DETECTOR).
+	it = item(root, "tracking", "blob_detector");
+	if (cJSON_IsString(it) && (strcmp(it->valuestring, "v2") == 0 || strcmp(it->valuestring, "original") == 0)) {
+		put("RIFTLINUX_BLOB_DETECTOR", it->valuestring, "tracking.blob_detector");
 	}
 	// How long a Touch out of the sensors' view is carried on by its motion sensor before it is held.
 	it = item(root, "controllers", "coast_ms");
@@ -425,6 +444,48 @@ lsfg_vk_to_env(const cJSON *root)
 	}
 	return "lsfg-vk (" + manifest + ") is kept out of this process: it has crashed SteamVR's server with RiftLinux's " +
 	       "display (display.lsfg_vk; games keep it)";
+}
+
+/*!
+ * diagnostics.record (settings.json, riftlinux-setup record on): the tracker's and the headset's info lines into the
+ * log and a recording of the session (the cameras' blobs, solves, IMU, output poses) into diagnostics.dir (default the
+ * cache folder's riftlinux, which SteamVR's container shares), so a session that goes wrong can be replayed and
+ * understood. Off by default (about 3 MB a second). The SteamVR driver and RiftLinux's own runtime both call this at
+ * their start, before the tracker is made; environment variables already set win. Returns the recording's path, empty
+ * when recording is off.
+ */
+inline std::string
+diagnostics_to_env(const cJSON *root)
+{
+	const cJSON *diag = cJSON_GetObjectItemCaseSensitive(root, "diagnostics");
+	if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(diag, "record"))) {
+		return {};
+	}
+	const cJSON *dir = cJSON_GetObjectItemCaseSensitive(diag, "dir");
+	std::string where;
+	if (cJSON_IsString(dir)) {
+		where = dir->valuestring;
+	} else {
+		const char *cache = getenv("XDG_CACHE_HOME");
+		const char *home = getenv("HOME");
+		where = std::string(cache != nullptr && cache[0] != '\0' ? cache
+		                    : home != nullptr                     ? std::string(home) + "/.cache"
+		                                                          : std::string("/tmp")) +
+		        "/riftlinux";
+		// Its parent exists; the folder itself may not yet.
+		mkdir(where.c_str(), 0700);
+	}
+	char stamp[32];
+	const time_t now = time(nullptr);
+	struct tm tm_now;
+	localtime_r(&now, &tm_now);
+	strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm_now);
+	const std::string file = where + "/riftlinux-" + stamp + ".ctdata";
+	setenv("CONSTELLATION_TRACKER_DATA_RECORDER_OUTPUT", file.c_str(), 0);
+	setenv("CONSTELLATION_TRACKER_LOG", "info", 0);
+	setenv("RIFT_LOG", "info", 0);
+	const char *used = getenv("CONSTELLATION_TRACKER_DATA_RECORDER_OUTPUT");
+	return used != nullptr ? std::string(used) : file;
 }
 
 } // namespace rl::settings

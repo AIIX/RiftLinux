@@ -584,14 +584,35 @@ multi_main_loop(struct multi_system_compositor *msc)
 		// Now we know the diff, broadcast to pacers.
 		broadcast_timings_to_pacers(msc, predicted_display_time_ns, predicted_display_period_ns, diff_ns);
 
+		const int64_t t_begin_ns = os_monotonic_get_ns();
 		xrt_comp_begin_frame(xc, frame_id);
 
 		// Make sure that the clients doesn't go away while we transfer layers.
+		const int64_t t_lock_ns = os_monotonic_get_ns();
 		os_mutex_lock(&msc->list_and_timing_lock);
+		const int64_t t_locked_ns = os_monotonic_get_ns();
 		transfer_layers_locked(msc, predicted_display_time_ns, frame_id);
 		os_mutex_unlock(&msc->list_and_timing_lock);
 
+		const int64_t t_commit_ns = os_monotonic_get_ns();
 		xrt_comp_layer_commit(xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID);
+
+		// RiftLinux, the slow-frame log: the frame's steps here (the commit draws it), when they took a
+		// refresh.
+		const int64_t t_end_ns = os_monotonic_get_ns();
+		if (t_end_ns - t_begin_ns > predicted_display_period_ns && predicted_display_period_ns > 0) {
+			static int64_t last_log_ns = 0;
+			if (t_end_ns - last_log_ns > U_TIME_1S_IN_NS / 2) {
+				last_log_ns = t_end_ns;
+				U_LOG_W(
+				    "Slow compositor frame: %.1f ms: begin %.1f, waiting for the clients' lock %.1f, "
+				    "taking "
+				    "their layers %.1f, drawing %.1f",
+				    (double)(t_end_ns - t_begin_ns) / 1e6, (double)(t_lock_ns - t_begin_ns) / 1e6,
+				    (double)(t_locked_ns - t_lock_ns) / 1e6, (double)(t_commit_ns - t_locked_ns) / 1e6,
+				    (double)(t_end_ns - t_commit_ns) / 1e6);
+			}
+		}
 
 		// Re-lock the thread for check in while statement.
 		os_thread_helper_lock(&msc->oth);

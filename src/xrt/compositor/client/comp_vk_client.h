@@ -12,6 +12,7 @@
 #pragma once
 
 #include "vk/vk_helpers.h"
+#include "os/os_threading.h"
 #include "vk/vk_cmd_pool.h"
 #include "xrt/xrt_gfx_vk.h"
 
@@ -62,6 +63,17 @@ struct client_vk_swapchain
  * @ingroup comp_client
  * @implements xrt_compositor
  */
+/*!
+ * RiftLinux: a destroyed swapchain's images and memory, waiting to be freed on @ref client_vk_compositor's own thread.
+ */
+struct client_vk_graveyard_entry
+{
+	struct client_vk_graveyard_entry *next;
+	uint32_t count;
+	VkImage images[XRT_MAX_SWAPCHAIN_IMAGES];
+	VkDeviceMemory mems[XRT_MAX_SWAPCHAIN_IMAGES];
+};
+
 struct client_vk_compositor
 {
 	struct xrt_compositor base;
@@ -85,6 +97,17 @@ struct client_vk_compositor
 	 * command buffers are freed, so applications that make many swapchains do not grow the pool.
 	 */
 	PFN_vkTrimCommandPool trim_pool;
+
+	/*!
+	 * RiftLinux: destroyed swapchains' images and memory are freed on a thread of their own: freeing large imported
+	 * images takes milliseconds (about 10 ms for a 4K swapchain on NVIDIA), which xrDestroySwapchain no longer waits
+	 * for. Emptied before the compositor goes away. Not initialized: freed at once, as before.
+	 */
+	struct
+	{
+		struct os_thread_helper oth;
+		struct client_vk_graveyard_entry *head;
+	} graveyard;
 
 	bool renderdoc_enabled;
 	VkCommandBuffer dcb;

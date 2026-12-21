@@ -59,6 +59,18 @@ struct vk_queue_builder
 struct vk_queue_pair
 vk_queue_builder_add(struct vk_queue_builder *builder, uint32_t family_index);
 
+/*!
+ * RiftLinux: another queue in a family already added, when the family has one more (@p family_queue_count, its
+ * queueCount); else the family's first queue, shared, as @ref vk_queue_builder_add gives.
+ *
+ * @param builder The builder to add the queue to.
+ * @param family_index The family index of the queue to add.
+ * @param family_queue_count How many queues the family has.
+ * @return The queue pair of the added (or shared) queue.
+ */
+struct vk_queue_pair
+vk_queue_builder_add_another(struct vk_queue_builder *builder, uint32_t family_index, uint32_t family_queue_count);
+
 
 #ifdef __cplusplus
 }

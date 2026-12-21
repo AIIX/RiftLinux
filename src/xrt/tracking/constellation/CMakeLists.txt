@@ -18,12 +18,13 @@ add_library(
 	loose_part.hpp
 	pose_metrics.c
 	pose_metrics.h
+	rl_blob_detector.c
+	rl_blob_detector.h
 	t_constellation_tracker_dataset.cpp
 	t_constellation_tracker_dataset.hpp
 	t_constellation_tracker_internal.hpp
 	t_constellation_tracker.cpp
 	t_constellation_tracker.h
-	t_led_sync_refinement.h
 	t_rift_blobwatch.c
 	t_rift_blobwatch.h
 	lambdatwist/cubic.h
@@ -33,9 +34,6 @@ add_library(
 	lambdatwist/quadratic.h
 	lambdatwist/refine_lambda.h
 	lambdatwist/vec.h
-	led_sync/t_led_sync_refinement.c
-	led_sync/pssense_gray_code.h
-	led_sync/led_sync_internal.h
 	optimizer/imu_preintegration.hpp
 	optimizer/internal_math.cpp
 	optimizer/internal_math.hpp
@@ -64,19 +62,3 @@ target_link_libraries(
 		Eigen3::Eigen
 	)
 
-if(XRT_FEATURE_RERUN)
-	target_link_libraries(constellation PRIVATE rerun_sdk)
-
-	target_sources(
-		constellation
-		PRIVATE
-			constellation_rerun_common.hpp
-			constellation_tracker_rerun.cpp
-			constellation_tracker_rerun.hpp
-			constellation_tracker_rerun_blobwatch.h
-			optimizer/rig_calibration_rerun.cpp
-			optimizer/rig_calibration_rerun.hpp
-			optimizer/sensor_fusion_rerun.cpp
-			optimizer/sensor_fusion_rerun.hpp
-		)
-endif()

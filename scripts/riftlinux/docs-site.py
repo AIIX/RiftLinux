@@ -29,7 +29,7 @@ SITE_DESCRIPTION = ("RiftLinux, the open-source Linux driver for the Oculus Rift
 # The pages in the site's menu, in this order, with their short menu labels (the index is the home page; a page's
 # full title is for search results and its own heading).
 MENU = {"getting-started.md": "Getting started", "rift-tab.md": "Rift tab", "sensors.md": "Sensors",
-        "controllers.md": "Controllers", "picture.md": "Picture", "openxr-without-steamvr.md": "OpenXR",
+        "controllers.md": "Controllers", "picture.md": "Picture", "openxr-without-steamvr.md": "Without SteamVR",
         "settings.md": "Settings", "troubleshooting.md": "Troubleshooting", "faq.md": "FAQ"}
 # The theme's header with the menu's labels from each page's "nav" (the theme shows titles, too long for a menu).
 HEADER = """<header class="site-header" role="banner">

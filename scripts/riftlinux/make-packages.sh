@@ -22,6 +22,7 @@
 #   /usr/share/icons/hicolor/256x256/apps/riftlinux.png
 #   /usr/lib/udev/rules.d/70-rift-cv1.rules     device access (uaccess) and registration when the headset appears
 #   /usr/lib/systemd/user/riftlinux-register.service
+#   /usr/lib/systemd/user/riftlinux-headset-watch.service   putting the headset on starts Rift Home (an option)
 #   /etc/xdg/autostart/riftlinux-register.desktop
 #   /usr/lib/riftlinux/after-install.sh         run as root after installing
 #   /usr/lib/riftlinux/before-remove.sh         run as root before removing (not on upgrades)
@@ -68,6 +69,7 @@ install -d "$R/usr/share/licenses/riftlinux"
 install -m 0644 "$NAT"/licenses/* "$R/usr/share/licenses/riftlinux/"
 install -m 0644 "$SRC/scripts/riftlinux/udev/70-rift-cv1.rules" "$R/usr/lib/udev/rules.d/"
 install -m 0644 "$SRC/scripts/riftlinux/packaging/riftlinux-register.service" "$R/usr/lib/systemd/user/"
+install -m 0644 "$SRC/scripts/riftlinux/packaging/riftlinux-headset-watch.service" "$R/usr/lib/systemd/user/"
 install -m 0644 "$SRC/scripts/riftlinux/packaging/riftlinux-register.desktop" "$R/etc/xdg/autostart/"
 install -m 0755 "$SRC/scripts/riftlinux/packaging/after-install.sh" "$R/usr/lib/riftlinux/after-install.sh"
 install -m 0755 "$SRC/scripts/riftlinux/packaging/before-remove.sh" "$R/usr/lib/riftlinux/before-remove.sh"
@@ -267,6 +269,7 @@ if [ \$1 -eq 0 ]; then /usr/lib/riftlinux/before-remove.sh; fi
 /usr/lib/riftlinux
 /usr/lib/udev/rules.d/70-rift-cv1.rules
 /usr/lib/systemd/user/riftlinux-register.service
+/usr/lib/systemd/user/riftlinux-headset-watch.service
 %config(noreplace) /etc/xdg/autostart/riftlinux-register.desktop
 /usr/share/doc/riftlinux
 /usr/share/licenses/riftlinux

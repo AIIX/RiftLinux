@@ -82,8 +82,7 @@
 
             nativeBuildInputs = oldAttrs.nativeBuildInputs ++ nativeBuildInputsToUpstream;
             buildInputs = oldAttrs.buildInputs ++ buildInputsToUpstream;
-            # RiftLinux's own Rift driver (OpenHMD would replace it)
-            cmakeFlags = lib.remove "-DXRT_HAVE_STEAM:BOOL=TRUE" oldAttrs.cmakeFlags ++ [ "-DXRT_BUILD_DRIVER_OHMD=OFF" ];
+            cmakeFlags = lib.remove "-DXRT_HAVE_STEAM:BOOL=TRUE" oldAttrs.cmakeFlags;
 
             patches = [ ];
 

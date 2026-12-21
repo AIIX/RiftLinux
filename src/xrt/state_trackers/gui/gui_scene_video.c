@@ -20,9 +20,6 @@
 #include "gui_common.h"
 #include "gui_imgui.h"
 
-#ifdef XRT_BUILD_DRIVER_DEPTHAI
-#include "depthai/depthai_interface.h"
-#endif
 
 
 /*!
@@ -51,49 +48,6 @@ static ImVec2 button_dims = {256 + 64, 0};
  *
  */
 
-#ifdef XRT_BUILD_DRIVER_DEPTHAI
-static void
-create_depthai_monocular(struct video_select *vs)
-{
-	vs->xfctx = U_TYPED_CALLOC(struct xrt_frame_context);
-
-	vs->xfs = depthai_fs_monocular_rgb(vs->xfctx);
-	if (vs->xfs == NULL) {
-		U_LOG_E("Failed to open DepthAI camera!");
-		free(vs->xfctx);
-		vs->xfctx = NULL;
-		return;
-	}
-
-	xrt_fs_enumerate_modes(vs->xfs, &vs->modes, &vs->num_modes);
-}
-
-static void
-create_depthai_stereo(struct video_select *vs)
-{
-	vs->xfctx = U_TYPED_CALLOC(struct xrt_frame_context);
-
-
-	struct depthai_slam_startup_settings settings = {0};
-	settings.frames_per_second = 60;
-	settings.half_size_ov9282 = false;
-	settings.want_cameras = true;
-	settings.want_imu = false;
-
-
-	vs->xfs = depthai_fs_slam(vs->xfctx, &settings);
-	if (vs->xfs == NULL) {
-		U_LOG_E("Failed to open DepthAI camera!");
-		free(vs->xfctx);
-		vs->xfctx = NULL;
-		return;
-	}
-	vs->settings->camera_type = XRT_SETTINGS_CAMERA_TYPE_SLAM;
-
-
-	xrt_fs_enumerate_modes(vs->xfs, &vs->modes, &vs->num_modes);
-}
-#endif /* XRT_BUILD_DRIVER_DEPTHAI */
 
 static void
 on_video_device(struct xrt_prober *xp,
@@ -171,15 +125,6 @@ scene_render(struct gui_scene *scene, struct gui_program *p)
 	if (vs->xfs == NULL) {
 		xrt_prober_list_video_devices(p->xp, on_video_device, vs);
 
-#ifdef XRT_BUILD_DRIVER_DEPTHAI
-		igSeparator();
-		if (igButton("DepthAI (Monocular)", button_dims)) {
-			create_depthai_monocular(vs);
-		}
-		if (igButton("DepthAI (Stereo)", button_dims)) {
-			create_depthai_stereo(vs);
-		}
-#endif
 	} else if (vs->num_modes == 0) {
 		// No modes on it :(
 		igText("No modes found on '%s'!", vs->xfs->name);

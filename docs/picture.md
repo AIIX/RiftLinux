@@ -2,7 +2,7 @@
 SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
 SPDX-License-Identifier: CC-BY-4.0
 -->
-<!-- description: The Rift CV1's picture on Linux: direct mode, Auto-HDR for its OLED panel, HDR games and video, ASW-style motion smoothing, panel uniformity from the headset's factory calibration, true render size. -->
+<!-- description: The Rift CV1's picture on Linux: direct mode, Auto-HDR for its OLED panel, HDR games and HDR video in Rift Home, ASW-style motion smoothing, panel uniformity from the headset's factory calibration, true render size. -->
 
 # The picture: direct mode, Auto-HDR, HDR and motion smoothing on the Rift CV1
 
@@ -38,7 +38,7 @@ Windows' own Auto HDR does not reach a VR headset; on the Rift this exists only 
   brightness measured while it plays). A player has to hand that metadata over: in SteamVR over the driver's socket, in
   native OpenXR with the `XR_MNDX_composition_layer_hdr` extension. The README's
   [Only on Linux](../README.md#windows-oculus-runtime-and-linux-riftlinux) section has the details for player authors.
-  No player does this yet.
+  [Rift Home](https://github.com/AIIX/RiftHome) hands it over for the videos it plays (mpv) and for Firefox.
 - **HDR Bright** (Rift tab): HDR games and videos placed brighter, like a TV's bright picture mode. It needs HDR
   content; the tab shows whether any is on screen.
 
@@ -47,13 +47,11 @@ Every HDR part has its own switch in `~/.config/riftlinux/settings.json` (README
 ## Motion smoothing (ASW-style)
 
 When a game cannot keep 90 frames a second, **motion smoothing** holds it at 45 (or 30) and makes the frames in between
-from the motion between its last two frames, turned to your newest head position. This is what Oculus' ASW 1.0 does.
+from the motion between its last two frames, turned to your newest head position, in SteamVR and in RiftLinux's own
+runtime. This is what Oculus' ASW 1.0 does.
 On NVIDIA RTX 30 and newer it uses the GPU's optical flow engine; on other GPUs a compute fallback that did as well on
 recorded games. Switch it in the Rift tab (*Settings*, *Motion smoothing*); the *Performance* card shows how many
 frames it makes.
-
-ASW 2.0 on Windows also corrects sideways head movement with the game's depth image, for games that send one; that
-is not in RiftLinux yet.
 
 ## Panel uniformity
 

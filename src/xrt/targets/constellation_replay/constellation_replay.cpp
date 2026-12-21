@@ -38,6 +38,7 @@
 
 #include "constellation/t_constellation_tracker_internal.hpp"
 #include "constellation/t_constellation_tracker_dataset.hpp"
+#include "constellation/rl_blob_detector.h"
 #include "constellation/t_rift_blobwatch.h"
 #include "constellation/t_touch_app_pose.h"
 
@@ -352,6 +353,9 @@ struct Options
 
 	//! `frames` mode: a directory of recorded camera frames and IMU samples (frames.zst, frames.csv, imu.csv).
 	std::string frames_dir;
+	//! `frames` mode: every frame stamped this much later than its exposure's start (the middle of the exposure: half
+	//! its length), microseconds.
+	double frame_offset_us{0.0};
 	//! `frames` mode: the blobwatch's thresholds, the Rift driver's by default.
 	int pixel_threshold{RIFT_BLOBWATCH_PIXEL_THRESHOLD_CV1};
 	int blob_threshold{RIFT_BLOBWATCH_BLOB_REQUIRED_THRESHOLD_CV1};
@@ -373,6 +377,11 @@ struct Options
 	std::string loose_part;
 	//! `frames` mode: cameras whose frames are left out, as if not connected (camera indices of mosaic 0).
 	std::vector<int> skip_cameras;
+	//! `frames` mode: each camera keeps only every Nth of its frames (N = number of cameras), camera c the frames c,
+	//! c + N, ...: no exposure is ever seen by two cameras at once, as with sensors that are not in step.
+	bool alternate_cameras{false};
+	//! `frames` mode: opt-in blob-order permutation control (0 = off, <0 = reverse, >0 = deterministic shuffle seed).
+	int permute_blobs{0};
 	//! `frames` mode: the blobwatch's largest blob, wider or taller is dropped (injected blobs too).
 	int max_blob_width{RIFT_BLOBWATCH_DEFAULT_MAX_BLOB_WIDTH};
 	//! `frames` mode: hand frames over at the pace they were captured, as live, not as fast as they go.
@@ -380,6 +389,11 @@ struct Options
 	//! `track` mode: the fusion's thread caught up before each camera sample too, not only after it (the IMU
 	//! samples handed over in between all in, as live where it keeps up): the run no longer depends on timing.
 	bool fusion_sync{false};
+	//! frames: the headset's factory accelerometer matrix and offset (accel_offset / accel_matrix lines) applied.
+	std::string imu_cal;
+	//! frames: ask device reset_dev's fusion to start over once, reset_at_s seconds into the frames (-1: never).
+	int reset_dev{-1};
+	double reset_at_s{0.0};
 	//! track: stretches of the run, in seconds from its first sample, in which no sensor sees anything.
 	std::vector<std::pair<double, double>> blind;
 	//! `frames` mode: run the tracker's camera threads as live does, fast and slow searches racing the frames.
@@ -387,6 +401,9 @@ struct Options
 	//! `frames` mode: place the cameras where the template's last samples have them (a run that placed them
 	//! again, when the sensors stood elsewhere than in the template's own session), not its first.
 	bool placement_last{false};
+	std::string dump_models;
+	//! `frames` mode: no camera placed at all, as on a first start with nothing saved: the tracker places them itself.
+	bool unplaced{false};
 	//! `frames` mode: every so many seconds the controllers are forgotten (prior, last pose, labels), so they have
 	//! to be found again from scratch: how a lost controller comes back, measured. 0 never.
 	double forget_every_s{0.0};
@@ -441,6 +458,8 @@ usage()
     "            by what it finds, as the driver does\n"
     "  --tilt-imu D,DEG[,X,Y,Z] track: device D's IMU turned DEG degrees about axis X,Y,Z (its own frame; default\n"
     "            1,0,0), as an IMU seated off its LED ring reads\n"
+    "  --frame-offset-us U    frames: each frame stamped U microseconds after its exposure started (half the\n"
+    "                         exposure: its middle); default 0, the start\n"
     "  --imu-lead-ms T        track: IMU samples up to T ms after a camera sample are in when it is\n"
 	    "                         processed (default 10).\n"
 	    "  --touch-fresh-ms T     track: a Touch's fusion pose is used up to T ms after its last solve\n"
@@ -452,9 +471,16 @@ usage()
 	    "  --frames-dir D         frames: run the Rift blobwatch and the tracker on raw sensor frames and IMU\n"
 	    "                         samples from D (frames.zst, frames.csv, imu.csv), <in.ctdata> giving the cameras,\n"
 	    "                         their placement and the devices. Implies --prior fusion.\n"
+	    "  --dump-models FILE    frames: write the cameras' intrinsics and placements and the devices' LED models\n"
+	    "                        as JSON, for running another tracker on the same recording\n"
 	    "  --placement-last 0|1  frames: the cameras placed as in <in.ctdata>'s last samples (a run that\n"
 	    "                         placed them again), not its first (0).\n"
+	    "  --unplaced 0|1        frames: no camera placed, as a first start with nothing saved (0).\n"
 	    "  --skip-camera C        frames: leave camera C's frames out, as if it were not connected (repeatable).\n"
+	    "  --alternate-cameras 0|1  frames: camera c keeps only its frames c, c+N, ... (N cameras): never two views of\n"
+	    "                         one exposure, as with sensors that are not in step. Each camera's frame time spent in\n"
+	    "                         the blob detector is logged at the end either way (\"Detector: ...\").\n"
+	    "  --permute-blobs N     frames: order-noise control; 0 = off, <0 = reverse blob order, >0 = shuffle seed.\n"
 	    "  --loose-part FILE      frames, track: the headset's adjustable part (the CV1's rear headband LEDs)\n"
 	    "                         from FILE, JSON {\"serial\": S, \"leds\": [{\"id\", \"position\": [x, y, z],\n"
 	    "                         \"normal\": [x, y, z]}]} in the Rift driver's device axes; the tracker measures\n"
@@ -466,6 +492,8 @@ usage()
 	    "  --blind S,E[,S,E...]  track: no sensor sees anything from S to E seconds after the first sample (the IMU\n"
 	    "                        and the app's queries go on), to compare what is held with what was tracked.\n"
 	    "  --fusion-sync 0|1     track: the fusion catches up before each camera sample too (no timing in the run)\n"
+	    "  --reset-at D,T        frames: device D's fusion asked to start over once, T s into the frames\n"
+	    "  --imu-cal F           frames: device 0's accelerometer through the factory matrix in F\n"
     "  --realtime 0|1        frames, track: hand frames (track: samples and the app's queries) over at the pace\n"
 	    "                        they were captured (0); what the fusion times on the clock then runs as live.\n"
 	    "  --threaded 0|1        frames: run the tracker's camera threads as live (0, one thread).\n"
@@ -532,6 +560,13 @@ parse_options(int argc, char **argv, Options &o)
 			for (size_t k = 0; k + 1 < v.size(); k += 2) {
 				o.blind.emplace_back(v[k], v[k + 1]);
 			}
+		} else if (arg == "--imu-cal") {
+			o.imu_cal = value;
+		} else if (arg == "--reset-at") {
+			if (sscanf(value, "%d,%lf", &o.reset_dev, &o.reset_at_s) != 2) {
+				fprintf(stderr, "--reset-at takes D,T\n");
+				return false;
+			}
 		} else if (arg == "--fusion-sync") {
 			o.fusion_sync = atoi(value) != 0;
 		} else if (arg == "--realtime") {
@@ -540,14 +575,24 @@ parse_options(int argc, char **argv, Options &o)
 			o.threaded = atoi(value) != 0;
 		} else if (arg == "--skip-camera") {
 			o.skip_cameras.push_back(atoi(value));
+		} else if (arg == "--alternate-cameras") {
+			o.alternate_cameras = atoi(value) != 0;
+		} else if (arg == "--permute-blobs") {
+			o.permute_blobs = atoi(value);
 		} else if (arg == "--loose-part") {
 			o.loose_part = value;
 		} else if (arg == "--placement-last") {
 			o.placement_last = atoi(value) != 0;
+		} else if (arg == "--dump-models") {
+			o.dump_models = value;
+		} else if (arg == "--unplaced") {
+			o.unplaced = atoi(value) != 0;
 		} else if (arg == "--forget-every") {
 			o.forget_every_s = atof(value);
 		} else if (arg == "--rest-bias") {
 			o.rest_bias = atoi(value) != 0;
+		} else if (arg == "--frame-offset-us") {
+			o.frame_offset_us = atof(value);
 		} else if (arg == "--imu-lead-ms") {
 			o.imu_lead_ms = atof(value);
 		} else if (arg == "--frames-dir") {
@@ -941,6 +986,9 @@ do_replay(const Options &o)
 			std::unique_lock lock(camera->processing_lock);
 			camera->locked_data.Txr_origin_cam = start;
 			camera->locked_data.has_concrete_pose = true;
+			// As the driver's restore of a saved room: a placement from before this session.
+			camera->placement_held.store(true);
+			camera->placement_generation.fetch_add(1);
 		}
 		fprintf(stderr, "Live camera poses: %zu camera(s) placed where the recording had them\n",
 		        recorded_cam_pose.size());
@@ -1377,13 +1425,89 @@ inject_destroy(t_blob_sink *tbs)
 	(void)tbs;
 }
 
+/*!
+ * Between a camera's blob detector and the tracker: measures the time the tracker side takes for each observation,
+ * so the replay can tell the detector's own time per frame (the whole push minus this).
+ */
+struct DetectorTimingSink
+{
+	t_blob_sink base{};
+	t_blob_sink *next{nullptr};
+	int64_t downstream_ns{0};
+};
+
+extern "C" void
+detector_timing_push_blobs(t_blob_sink *tbs, t_blob_observation *tbo)
+{
+	DetectorTimingSink *s = container_of(tbs, DetectorTimingSink, base);
+	const auto t0 = std::chrono::steady_clock::now();
+	t_blob_sink_push_blobs(s->next, tbo);
+	s->downstream_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+}
+
+extern "C" void
+detector_timing_destroy(t_blob_sink *tbs)
+{
+	(void)tbs;
+}
+
+/*!
+ * Optional pass-through sink that permutes blob delivery order (reverse or deterministic shuffle)
+ * without touching either detector or tracker, measuring the tracker's order-noise floor.
+ */
+struct PermuteBlobsSink
+{
+	t_blob_sink base{};
+	t_blob_sink *next{nullptr};
+	int seed{0};
+	uint64_t cam_idx{0};
+	std::vector<t_blob> scratch;
+};
+
+extern "C" void
+permute_blobs_push(t_blob_sink *tbs, t_blob_observation *tbo)
+{
+	PermuteBlobsSink *s = container_of(tbs, PermuteBlobsSink, base);
+	if (tbo == nullptr || tbo->num_blobs <= 1) {
+		t_blob_sink_push_blobs(s->next, tbo);
+		return;
+	}
+	s->scratch.assign(tbo->blobs, tbo->blobs + tbo->num_blobs);
+	if (s->seed < 0) {
+		std::reverse(s->scratch.begin(), s->scratch.end());
+	} else {
+		uint64_t st = (static_cast<uint64_t>(s->seed) * 0x9e3779b97f4a7c15ULL) ^
+		              (tbo->sequence_id * 0xbf58476d1ce4e5b9ULL) ^ (s->cam_idx * 0x94d049bb133111ebULL);
+		if (st == 0) {
+			st = 1;
+		}
+		for (size_t i = s->scratch.size() - 1; i > 0; i--) {
+			st ^= st >> 12;
+			st ^= st << 25;
+			st ^= st >> 27;
+			const uint64_t r = st * 0x2545f4914f6cdd1dULL;
+			const size_t j = static_cast<size_t>(r % (i + 1));
+			std::swap(s->scratch[i], s->scratch[j]);
+		}
+	}
+	t_blob_observation copy = *tbo;
+	copy.blobs = s->scratch.data();
+	t_blob_sink_push_blobs(s->next, &copy);
+}
+
+extern "C" void
+permute_blobs_destroy(t_blob_sink *tbs)
+{
+	(void)tbs;
+}
+
 int
 do_frames(const Options &o)
 {
 	ct::DatasetReader dataset(o.in_file);
 	std::map<std::pair<size_t, size_t>, xrt_pose> cam_pose;
 	for (const auto &sample : dataset.samples) {
-		if (sample.Txr_world_cam.has_value()) {
+		if (sample.Txr_world_cam.has_value() && !o.unplaced) {
 			const auto key = std::make_pair(sample.mosaic_index, sample.camera_index);
 			if (o.placement_last) {
 				cam_pose[key] = sample.Txr_world_cam.value();
@@ -1418,8 +1542,52 @@ do_frames(const Options &o)
 		}
 	}
 
+	if (!o.dump_models.empty()) {
+		FILE *f = fopen(o.dump_models.c_str(), "w");
+		if (f != nullptr) {
+			fprintf(f, "{\"cameras\": [");
+			for (size_t i = 0; i < dataset.mosaics.size(); i++) {
+				for (size_t j = 0; j < params.mosaics[i].num_cameras; j++) {
+					const auto &c = params.mosaics[i].cameras[j];
+					const auto &k = c.calibration;
+					const xrt_pose &pose = c.pose_in_origin;
+					fprintf(f,
+					        "%s\n {\"mosaic\": %zu, \"camera\": %zu, \"width\": %d, \"height\": %d, \"fx\": %.9g, "
+					        "\"fy\": %.9g, \"cx\": %.9g, \"cy\": %.9g, \"distortion_model\": %d, \"distortion\": [",
+					        (i == 0 && j == 0) ? "" : ",", i, j, k.image_size_pixels.w, k.image_size_pixels.h,
+					        k.intrinsics[0][0], k.intrinsics[1][1], k.intrinsics[0][2], k.intrinsics[1][2],
+					        static_cast<int>(k.distortion_model));
+					for (size_t d = 0; d < 8; d++) {
+						fprintf(f, "%s%.12g", d ? ", " : "", k.distortion_parameters_as_array[d]);
+					}
+					fprintf(f,
+					        "], \"placed\": %s, \"Txr_world_cam\": [%.9g, %.9g, %.9g, %.9g, %.9g, %.9g, %.9g]}",
+					        c.has_concrete_pose ? "true" : "false", pose.position.x, pose.position.y,
+					        pose.position.z, pose.orientation.x, pose.orientation.y, pose.orientation.z,
+					        pose.orientation.w);
+				}
+			}
+			fprintf(f, "\n], \"devices\": [");
+			for (size_t d = 0; d < dataset.devices.size(); d++) {
+				const auto &m = dataset.devices[d].led_model;
+				fprintf(f, "%s\n {\"index\": %zu, \"leds\": [", d ? "," : "", d);
+				for (size_t l = 0; l < m.led_count; l++) {
+					const auto &led = m.leds[l];
+					fprintf(f, "%s{\"id\": %d, \"position\": [%.9g, %.9g, %.9g], \"normal\": [%.9g, %.9g, %.9g]}",
+					        l ? ", " : "", static_cast<int>(led.id), led.position.x, led.position.y,
+					        led.position.z, led.normal.x, led.normal.y, led.normal.z);
+				}
+				fprintf(f, "]}");
+			}
+			fprintf(f, "\n]}\n");
+			fclose(f);
+			fprintf(stderr, "Models written to %s\n", o.dump_models.c_str());
+		}
+	}
+
 	auto tracker = std::make_unique<ct::ConstellationTracker>(&params);
-	tracker->calibration_held = true;
+	// Unplaced: the tracker measures the room itself, as on a first start.
+	tracker->calibration_held = !o.unplaced;
 	tracker->data_recorder = std::make_unique<ct::DataRecorder>(tracker.get(), o.out_file);
 
 	std::map<t_constellation_device_id_t, t_constellation_device_id_t> device_ids;
@@ -1523,6 +1691,9 @@ do_frames(const Options &o)
 	// One blobwatch per camera of the first mosaic, feeding the tracker's camera.
 	struct xrt_frame_context xfctx = {};
 	std::vector<struct xrt_frame_sink *> frame_sinks;
+	std::vector<DetectorTimingSink> timing(params.mosaics[0].num_cameras);
+	std::vector<PermuteBlobsSink> permute(params.mosaics[0].num_cameras);
+	const bool use_rl = rl_blob_detector_enabled();
 	for (size_t j = 0; j < params.mosaics[0].num_cameras; j++) {
 		struct t_rift_blobwatch_params bp = {
 		    .pixel_threshold = static_cast<uint8_t>(o.pixel_threshold),
@@ -1534,19 +1705,34 @@ do_frames(const Options &o)
 		struct xrt_frame_sink *sink = nullptr;
 		struct t_blobwatch *bw = nullptr;
 		t_blob_sink *blob_sink = params.mosaics[0].cameras[j].blob_sink;
+		if (o.permute_blobs != 0) {
+			permute[j].base.push_blobs = permute_blobs_push;
+			permute[j].base.destroy = permute_blobs_destroy;
+			permute[j].next = blob_sink;
+			permute[j].seed = o.permute_blobs;
+			permute[j].cam_idx = j;
+			blob_sink = &permute[j].base;
+		}
 		if (!inject[j].blobs.empty() || o.forget_every_s > 0.0) {
 			inject[j].base.push_blobs = inject_push_blobs;
 			inject[j].base.destroy = inject_destroy;
 			inject[j].next = blob_sink;
 			blob_sink = &inject[j].base;
 		}
-		if (t_rift_blobwatch_create(&bp, &xfctx, blob_sink, &sink, &bw) != 0) {
+		timing[j].base.push_blobs = detector_timing_push_blobs;
+		timing[j].base.destroy = detector_timing_destroy;
+		timing[j].next = blob_sink;
+		blob_sink = &timing[j].base;
+		const int bw_ret = use_rl ? rl_blob_detector_create(&bp, &xfctx, blob_sink, &sink, &bw)
+		                          : t_rift_blobwatch_create(&bp, &xfctx, blob_sink, &sink, &bw);
+		if (bw_ret != 0) {
 			fprintf(stderr, "Failed to create the blobwatch for camera %zu\n", j);
 			return 1;
 		}
 		frame_sinks.push_back(sink);
 	}
-	fprintf(stderr, "Blobwatch thresholds: pixel %d, blob %d\n", o.pixel_threshold, o.blob_threshold);
+	fprintf(stderr, "Blobwatch: %s, thresholds: pixel %d, blob %d\n", use_rl ? "rl-v2" : "orig",
+	        o.pixel_threshold, o.blob_threshold);
 
 	// Frame index and IMU samples.
 	std::vector<std::pair<int, timepoint_ns>> index;
@@ -1593,6 +1779,41 @@ do_frames(const Options &o)
 	}
 	fprintf(stderr, "%zu frames, %zu IMU samples\n", index.size(), imu.size());
 
+	if (!o.imu_cal.empty()) {
+		double off[3] = {};
+		double m[9] = {};
+		bool have_off = false;
+		bool have_m = false;
+		FILE *cf = fopen(o.imu_cal.c_str(), "r");
+		char key[64];
+		while (cf != nullptr && fscanf(cf, "%63s", key) == 1) {
+			if (strcmp(key, "accel_offset") == 0) {
+				have_off = fscanf(cf, "%lf %lf %lf", &off[0], &off[1], &off[2]) == 3;
+			} else if (strcmp(key, "accel_matrix") == 0) {
+				have_m = fscanf(cf, "%lf %lf %lf %lf %lf %lf %lf %lf %lf", &m[0], &m[1], &m[2], &m[3], &m[4],
+				                &m[5], &m[6], &m[7], &m[8]) == 9;
+			}
+		}
+		if (cf != nullptr) {
+			fclose(cf);
+		}
+		if (!have_off || !have_m) {
+			fprintf(stderr, "Can't read %s\n", o.imu_cal.c_str());
+			return 1;
+		}
+		// The samples have the offset taken off already: back on, through the matrix, off again.
+		for (auto &[dev, s] : imu) {
+			if (dev != 0) {
+				continue;
+			}
+			const double r[3] = {s.accel_m_s2.x + off[0], s.accel_m_s2.y + off[1], s.accel_m_s2.z + off[2]};
+			s.accel_m_s2.x = m[0] * r[0] + m[1] * r[1] + m[2] * r[2] - off[0];
+			s.accel_m_s2.y = m[3] * r[0] + m[4] * r[1] + m[5] * r[2] - off[1];
+			s.accel_m_s2.z = m[6] * r[0] + m[7] * r[1] + m[8] * r[2] - off[2];
+		}
+		fprintf(stderr, "Headset accelerometer: factory matrix applied from %s\n", o.imu_cal.c_str());
+	}
+
 	std::map<t_constellation_device_id_t, m_gyro_rest_bias> rest_bias;
 	if (o.rest_bias) {
 		for (auto &rd : replay_devices) {
@@ -1615,6 +1836,8 @@ do_frames(const Options &o)
 	std::vector<uint8_t> pixels;
 	auto start = std::chrono::steady_clock::now();
 	size_t done = 0;
+	std::vector<double> detector_ms;
+	std::vector<size_t> seen_per_camera(frame_sinks.size(), 0);
 	for (size_t k = 0; k < index.size(); k++) {
 		uint8_t header[17];
 		if (fread(header, 1, sizeof(header), zf) != sizeof(header)) {
@@ -1642,6 +1865,12 @@ do_frames(const Options &o)
 		if (cam < 0 || static_cast<size_t>(cam) >= frame_sinks.size() ||
 		    std::find(o.skip_cameras.begin(), o.skip_cameras.end(), cam) != o.skip_cameras.end()) {
 			continue;
+		}
+		if (o.alternate_cameras) {
+			const size_t nth = seen_per_camera[cam]++;
+			if (nth % frame_sinks.size() != static_cast<size_t>(cam)) {
+				continue;
+			}
 		}
 		if (o.from_s > 0.0 &&
 		    ts < index.front().second + static_cast<timepoint_ns>(o.from_s * U_TIME_1S_IN_NS)) {
@@ -1688,6 +1917,19 @@ do_frames(const Options &o)
 			}
 		}
 
+		if (o.reset_dev >= 0) {
+			static bool reset_done = false;
+			if (!reset_done && ts - index.front().second >= static_cast<timepoint_ns>(o.reset_at_s * U_TIME_1S_IN_NS)) {
+				reset_done = true;
+				for (auto &device : tracker->devices) {
+					if (static_cast<int>(device->id) == o.reset_dev) {
+						device->sensor_fusion->requestReset();
+						fprintf(stderr, "RESET device %d at %.3f s\n", o.reset_dev, o.reset_at_s);
+					}
+				}
+			}
+		}
+
 		if (o.forget_every_s > 0.0) {
 			static timepoint_ns next_forget_ns = 0;
 			const timepoint_ns every_ns = static_cast<timepoint_ns>(o.forget_every_s * U_TIME_1S_IN_NS);
@@ -1724,6 +1966,13 @@ do_frames(const Options &o)
 			if (app_next_ns == 0) {
 				app_next_ns = ts;
 			}
+			// One thread: the IMU samples just pushed can wake the fusion to finish a solve; the queries come after it,
+			// not racing it (a run under load otherwise tracked a controller differently from the same run idle).
+			if (!o.threaded && app_next_ns <= ts) {
+				for (auto &device : tracker->devices) {
+					device->sensor_fusion->waitIdle();
+				}
+			}
 			for (; app_next_ns <= ts; app_next_ns += app_period_ns) {
 				ct::optimizer::sensor_fusion::sensorFusionSetReplayClock(app_next_ns);
 				for (auto &rd : replay_devices) {
@@ -1738,10 +1987,15 @@ do_frames(const Options &o)
 		for (uint32_t y = 0; y < h; y++) {
 			memcpy(frame->data + y * frame->stride, pixels.data() + static_cast<size_t>(y) * w, w);
 		}
-		frame->timestamp = ts;
-		frame->source_timestamp = ts;
+		frame->timestamp = ts + static_cast<timepoint_ns>(o.frame_offset_us * U_TIME_1US_IN_NS);
+		frame->source_timestamp = frame->timestamp;
 		frame->source_sequence = k;
+		timing[cam].downstream_ns = 0;
+		const auto push_start = std::chrono::steady_clock::now();
 		xrt_sink_push_frame(frame_sinks[cam], frame);
+		const int64_t push_ns =
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - push_start).count();
+		detector_ms.push_back(static_cast<double>(push_ns - timing[cam].downstream_ns) * 1e-6);
 		xrt_frame_reference(&frame, nullptr);
 
 		for (auto &device : tracker->devices) {
@@ -1760,6 +2014,13 @@ do_frames(const Options &o)
 		        zstd_status);
 	}
 
+	if (!detector_ms.empty()) {
+		std::vector<double> ms = detector_ms;
+		std::sort(ms.begin(), ms.end());
+		auto q = [&](double f) { return ms[std::min(ms.size() - 1, static_cast<size_t>(f * ms.size()))]; };
+		fprintf(stderr, "Detector: %zu frames, ms p50 %.3f p90 %.3f p99 %.3f max %.3f\n", ms.size(), q(0.5), q(0.9),
+		        q(0.99), ms.back());
+	}
 	fprintf(stderr, "Replayed %zu frames in %.1f s, output %s\n", done,
 	        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), o.out_file.c_str());
 	for (auto &device : tracker->devices) {

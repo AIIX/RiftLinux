@@ -37,7 +37,7 @@ extern "C" {
 #endif
 
 
-#define VK_BUNDLE_MAX_QUEUES 4
+#define VK_BUNDLE_MAX_QUEUES 6
 
 /*
  *
@@ -116,6 +116,15 @@ struct vk_bundle
 	 * In compute-only mode, this is a separate graphics queue.
 	 */
 	struct vk_bundle_queue *graphics_queue;
+
+	/*!
+	 * @brief RiftLinux: swapchain set-up's queue.
+	 *
+	 * A second queue in the main queue's family where the family has one: a new swapchain's image layout
+	 * transitions, which its creation waits for, then do not wait behind the compositor's frame on the main queue.
+	 * Else aliases with main_queue.
+	 */
+	struct vk_bundle_queue *setup_queue;
 
 #if defined(VK_KHR_video_encode_queue)
 	/*!

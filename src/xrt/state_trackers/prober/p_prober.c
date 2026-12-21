@@ -31,17 +31,8 @@
 #include "v4l2/v4l2_interface.h"
 #endif
 
-#ifdef XRT_BUILD_DRIVER_VF
-#include "vf/vf_interface.h"
-#endif
 
-#ifdef XRT_BUILD_DRIVER_EUROC
-#include "euroc/euroc_interface.h"
-#endif
 
-#ifdef XRT_BUILD_DRIVER_REALSENSE
-#include "realsense/rs_interface.h"
-#endif
 
 #include <stdio.h>
 #include <string.h>
@@ -1283,32 +1274,8 @@ p_open_video_device(struct xrt_prober *xp,
 
 	XRT_MAYBE_UNUSED struct prober_device *pdev = (struct prober_device *)xpdev;
 
-#if defined(XRT_BUILD_DRIVER_VF)
-	const char *path = debug_get_option_vf_path();
-	if (path != NULL) {
-		struct xrt_fs *xfs = vf_fs_open_file(xfctx, path);
-		if (xfs) {
-			*out_xfs = xfs;
-			return 0;
-		}
-	}
-#endif
 
-#if defined(XRT_BUILD_DRIVER_EUROC)
-	const char *euroc_path = debug_get_option_euroc_path();
-	if (euroc_path != NULL) {
-		*out_xfs = euroc_player_create(xfctx, euroc_path, NULL); // Euroc will exit if it can't be created
-		return 0;
-	}
-#endif
 
-#if defined(XRT_BUILD_DRIVER_REALSENSE)
-	int rs_source_index = debug_get_num_option_rs_source_index();
-	if (rs_source_index != -1) {
-		*out_xfs = rs_source_create(xfctx, rs_source_index);
-		return 0;
-	}
-#endif
 
 #if defined(XRT_HAVE_V4L2)
 	if (pdev->num_v4ls == 0) {

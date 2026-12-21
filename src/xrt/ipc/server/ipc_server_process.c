@@ -27,6 +27,7 @@
 #include "util/u_trace_marker.h"
 #include "util/u_verify.h"
 #include "util/u_process.h"
+#include "util/u_notice.h"
 #include "util/u_debug_gui.h"
 #include "util/u_pretty_print.h"
 #include "math/m_mathinclude.h"
@@ -702,6 +703,10 @@ check_head_detect(struct ipc_server *s)
 
 	s->recenter_pending_since_ns = 0;
 	recenter(s, "Headset put on and the head settled");
+
+	// RiftLinux: SteamVR may be set to start on putting the headset on; while this runtime holds it, it did not
+	// (the Rift panel says so once a run, when that applies).
+	u_notice_post(U_NOTICE_SYSTEM, "steamvr-not-started", 0);
 }
 
 /*!
@@ -1084,6 +1089,8 @@ set_active_client_locked(struct ipc_server *s, uint32_t client_id)
 		s->global_state.active_client_index = index;
 		recent_push_locked(s, client_id);
 		update_server_state_locked(s);
+		// RiftLinux: which application the headset shows, for the log (the newest one takes over, or a switch).
+		IPC_INFO(s, "Shown in the headset: %s (client %u)", ics->client_state.info.application_name, client_id);
 	}
 
 	return XRT_SUCCESS;

@@ -115,6 +115,22 @@ struct comp_target_swapchain
 	} vblank;
 
 	/*!
+	 * RiftLinux: the display's refresh taken from when the driver hands back an image after a flip, instead of a
+	 * display event registered every frame (XRT_COMPOSITOR_VBLANK_EVENTS=0). Main compositor thread only.
+	 */
+	struct
+	{
+		bool enabled;
+		//! The refresh last taken as the display's, 0 before the first.
+		int64_t last_ns;
+		//! Frames in a row that came later than the expected refresh (a new phase after enough of them).
+		uint32_t late_in_a_row;
+		//! For the 10 s log line: refreshes taken, late wake-ups kept on the grid, re-syncs.
+		uint32_t taken, kept_on_grid, resyncs;
+		int64_t log_ns;
+	} vblank_from_acquire;
+
+	/*!
 	 * We print swapchain info as INFO the first time we create a
 	 * VkSWapchain, this keeps track if we have done it.
 	 */

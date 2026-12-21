@@ -48,16 +48,6 @@ add_subdirectory(util)
 add_library(aux_riftlinux INTERFACE)
 target_include_directories(aux_riftlinux INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 
-# Vive helper library.
-if(XRT_MODULE_AUX_VIVE)
-	add_subdirectory(vive)
-endif()
-
-# Modern HTC helper library, not related to lighthouse.
-if(XRT_MODULE_AUX_VIVE)
-	add_subdirectory(htc)
-endif()
-
 # Android library.
 if(ANDROID)
 	add_subdirectory(android)

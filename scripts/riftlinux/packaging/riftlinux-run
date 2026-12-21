@@ -7,6 +7,15 @@
 # Takes a program, an AppImage, a script or a .desktop launcher: the file managers' "Run with the Rift" (Dolphin) and
 # "Open With" (GNOME Files) use it. Without one it starts the runtime, as the app menu's "RiftLinux Runtime".
 # Usage: riftlinux-run [program-or-launcher [arguments]]
+#        riftlinux-run --xrizer <command>   (a SteamVR game through xrizer; Steam's launch options:
+#                                            riftlinux-run --xrizer %command%)
+# Started from a game's launch options in Steam, everything here inherits Steam's overlay (LD_PRELOAD), and every small
+# program these scripts start loads it first: the runtime's status check took ten seconds instead of a sixth of one, and
+# a game waited most of a minute for its runtime. These steps and the runtime run without it; the application gets it
+# back.
+APP_PRELOAD=${LD_PRELOAD-}
+APP_HAS_PRELOAD=${LD_PRELOAD+1}
+unset LD_PRELOAD
 D=${RIFTLINUX_NATIVE_DIR:-/usr/lib/riftlinux/native}
 # The way the kernel names the running program (it is found by that name): no doubled or trailing slashes, links followed.
 D=$(readlink -f "$D" 2>/dev/null || echo "$D")
@@ -14,6 +23,17 @@ LOG="${XDG_CACHE_HOME:-$HOME/.cache}/riftlinux/runtime.log"
 mkdir -p "$(dirname "$LOG")" 2>/dev/null
 
 [ $# -eq 0 ] && exec riftlinux-runtime
+
+# --xrizer: the application is a SteamVR (OpenVR) game, run on this runtime through xrizer.
+XRIZER=0
+if [ "$1" = "--xrizer" ]; then
+	XRIZER=1
+	shift
+	if [ $# -eq 0 ]; then
+		echo "riftlinux-run --xrizer: no game given (Steam's launch options: riftlinux-run --xrizer %command%)" >&2
+		exit 1
+	fi
+fi
 
 # Started from a remote (SSH) login: the desktop session's display and D-Bus, as the user's service manager has them;
 # the application needs them as the runtime does (WayVR shares the desktop through them). An SSH login's own display
@@ -79,6 +99,24 @@ say() {
 
 TARGET=$1
 shift
+# A command by its name, as in a launch option ("riftlinux-run env ... %command%"): the program it names on the PATH.
+case "$TARGET" in
+*/*) ;;
+*)
+	if [ ! -e "$TARGET" ]; then
+		# The PATH searched here, not the shell's own commands ("true", "echo" are both).
+		IFS_WAS=$IFS
+		IFS=:
+		for dir in $PATH; do
+			if [ -n "$dir" ] && [ -f "$dir/$TARGET" ] && [ -x "$dir/$TARGET" ]; then
+				TARGET=$dir/$TARGET
+				break
+			fi
+		done
+		IFS=$IFS_WAS
+	fi
+	;;
+esac
 NAME=$(basename "$TARGET")
 DIR=
 case "$TARGET" in
@@ -130,11 +168,49 @@ if [ "$(riftlinux-runtime --status)" != "running" ]; then
 	started=1
 fi
 
-say "Running $NAME on the Rift."
+RUNTIME_JSON="$D/openxr_riftlinux.json"
+VIA=
+if [ "$XRIZER" -eq 1 ]; then
+	# xrizer's runtime folder, as riftlinux-setup finds it (RIFTLINUX_XRIZER_DIR, riftlinux-setup xrizer <folder>,
+	# VR_OVERRIDE, ~/.config/openvr/openvrpaths.vrpath, then where packages put it): one search for both tools.
+	XDIR=$(riftlinux-setup xrizer path 2>/dev/null)
+	if [ -z "$XDIR" ]; then
+		say "xrizer not found: install it (Arch, CachyOS: the AUR package xrizer-git), or name its folder: riftlinux-setup xrizer <folder>."
+		[ "$started" -eq 1 ] && riftlinux-runtime --stop >/dev/null 2>&1
+		exit 1
+	fi
+	# The folder the game sees it in, and what it needs shared: a game in Steam's container (Steam Linux Runtime, its
+	# _v2-entry-point) sees the host's files under /run/host (its /usr is the runtime's own) and, elsewhere, only what is
+	# shared into it, xrizer's folder and the runtime's socket.
+	GAME_XDIR=$XDIR
+	case " $* " in
+	*/_v2-entry-point* | *pressure-vessel*)
+		RUNTIME_JSON="/run/host$D/openxr_riftlinux_flatpak.json"
+		case "$XDIR" in
+		/usr/*) GAME_XDIR="/run/host$XDIR" ;;
+		*) export PRESSURE_VESSEL_FILESYSTEMS_RO="${PRESSURE_VESSEL_FILESYSTEMS_RO:+$PRESSURE_VESSEL_FILESYSTEMS_RO:}$XDIR" ;;
+		esac
+		SOCK="${XDG_RUNTIME_DIR:-$HOME/.cache}/monado_comp_ipc"
+		export PRESSURE_VESSEL_FILESYSTEMS_RW="${PRESSURE_VESSEL_FILESYSTEMS_RW:+$PRESSURE_VESSEL_FILESYSTEMS_RW:}$SOCK"
+		;;
+	esac
+	# OpenVR finds its runtime in this file: xrizer, for this game only.
+	VRPATH="$(dirname "$LOG")/xrizer.vrpath"
+	printf '{"jsonid": "vrpathreg", "runtime": ["%s"], "version": 1}\n' "$GAME_XDIR" >"$VRPATH"
+	export VR_PATHREG_OVERRIDE="$VRPATH"
+	NAME="the game"
+	VIA=" through xrizer"
+fi
+
+say "Running $NAME on the Rift$VIA."
 if [ -n "$DIR" ]; then
 	cd "$DIR" || true
 fi
-XR_RUNTIME_JSON="$D/openxr_riftlinux.json" "$@"
+if [ -n "$APP_HAS_PRELOAD" ]; then
+	LD_PRELOAD="$APP_PRELOAD" XR_RUNTIME_JSON="$RUNTIME_JSON" "$@"
+else
+	XR_RUNTIME_JSON="$RUNTIME_JSON" "$@"
+fi
 RC=$?
 if [ "$started" -eq 1 ]; then
 	# Applications started after this one (a VR desktop, another game) keep the runtime: stopped once the last of them has

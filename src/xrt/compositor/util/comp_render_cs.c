@@ -20,6 +20,7 @@
 #include "math/m_api.h"
 #include "math/m_mathinclude.h"
 
+#include "util/u_debug.h"
 #include "util/u_misc.h"
 #include "util/u_trace_marker.h"
 
@@ -131,6 +132,177 @@ xrt_layer_to_cs_layer_type(const struct xrt_layer_data *data)
  *
  */
 
+/*
+ * RiftLinux, layer culling: the layer squasher reads every layer at every pixel of the view, so each small window or
+ * control cost as much as the whole room. A quad's rectangle in the view (its corners as the shader's rays meet them,
+ * a few pixels wider) lets the shader pass it by everywhere else. XRT_COMPOSITOR_LAYER_CULLING=0 for comparing.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(layer_culling, "XRT_COMPOSITOR_LAYER_CULLING", true)
+
+static void
+bounds_everywhere(float out_bounds[4])
+{
+	out_bounds[0] = -1e9f;
+	out_bounds[1] = -1e9f;
+	out_bounds[2] = 1e9f;
+	out_bounds[3] = 1e9f;
+}
+
+/*
+ * A quad's rectangle in the view (RiftLinux): the part of the quad inside the view's frustum, projected. Every pixel
+ * of the view looks along a direction inside the frustum, so whatever of the quad a pixel can hit lies in that part,
+ * and its projection holds every such pixel. The quad is clipped against the frustum's four sides, in view space with
+ * w = -z (the sides pass through the eye, so they also cut away everything at or behind it): nothing left, the quad
+ * cannot show in this view (an empty rectangle); a corner left at the eye itself (the eye in the quad's plane, seen
+ * edge-on), everywhere. The planes are u >= 0, u <= 1, v >= 0, v <= 1 of layer.comp's mapping, times w.
+ */
+static void
+quad_view_bounds(const struct xrt_matrix_4x4 *plane_to_view,
+                 const struct xrt_vec2 *size,
+                 const struct xrt_normalized_rect *pre_transform,
+                 const struct render_viewport_data *view,
+                 float out_bounds[4])
+{
+	bounds_everywhere(out_bounds);
+	if (!debug_get_bool_option_layer_culling() || pre_transform->w == 0.0f || pre_transform->h == 0.0f ||
+	    view->w == 0 || view->h == 0) {
+		return;
+	}
+
+	// The corners as (u * w, v * w, w): linear in view space, so clipping along edges stays exact in projection.
+	enum
+	{
+		MAX_POINTS = 4 + 4,
+	};
+	float pts[MAX_POINTS][3];
+	int count = 0;
+	for (int i = 0; i < 4; i++) {
+		// Around the quad, not across it: 0, 1, 3, 2 of the corner bits.
+		const int bits = i < 2 ? i : 5 - i;
+		const struct xrt_vec3 corner = {(bits & 1) ? 0.5f * size->x : -0.5f * size->x,
+		                                (bits & 2) ? 0.5f * size->y : -0.5f * size->y, 0.0f};
+		struct xrt_vec3 p;
+		math_matrix_4x4_transform_vec3(plane_to_view, &corner, &p);
+		const float w = -p.z;
+		pts[count][0] = (p.x - pre_transform->x * w) / pre_transform->w;
+		pts[count][1] = (-p.y - pre_transform->y * w) / pre_transform->h;
+		pts[count][2] = w;
+		count++;
+	}
+
+	// Sutherland-Hodgman against u*w >= 0, w - u*w >= 0, v*w >= 0, w - v*w >= 0.
+	for (int plane = 0; plane < 4 && count > 0; plane++) {
+		float out[MAX_POINTS][3];
+		int out_count = 0;
+		for (int i = 0; i < count; i++) {
+			const float *a = pts[i];
+			const float *b = pts[(i + 1) % count];
+			const float da = (plane & 1) ? a[2] - a[plane / 2] : a[plane / 2];
+			const float db = (plane & 1) ? b[2] - b[plane / 2] : b[plane / 2];
+			if (da >= 0.0f && out_count < MAX_POINTS) {
+				memcpy(out[out_count++], a, sizeof(out[0]));
+			}
+			if ((da >= 0.0f) != (db >= 0.0f) && out_count < MAX_POINTS) {
+				const float t = da / (da - db);
+				for (int k = 0; k < 3; k++) {
+					out[out_count][k] = a[k] + t * (b[k] - a[k]);
+				}
+				out_count++;
+			}
+		}
+		memcpy(pts, out, sizeof(out[0]) * (size_t)out_count);
+		count = out_count;
+	}
+
+	if (count == 0) {
+		// Nothing of the quad in the frustum: it shows nowhere in this view.
+		out_bounds[0] = 2.0f;
+		out_bounds[1] = 2.0f;
+		out_bounds[2] = -1.0f;
+		out_bounds[3] = -1.0f;
+		return;
+	}
+
+	float u_min = 1e9f, v_min = 1e9f, u_max = -1e9f, v_max = -1e9f;
+	for (int i = 0; i < count; i++) {
+		if (!(pts[i][2] > 1e-6f)) {
+			// A point at the eye (the quad seen edge-on through it): no rectangle; everywhere.
+			bounds_everywhere(out_bounds);
+			return;
+		}
+		const float u = pts[i][0] / pts[i][2];
+		const float v = pts[i][1] / pts[i][2];
+		u_min = fminf(u_min, u);
+		u_max = fmaxf(u_max, u);
+		v_min = fminf(v_min, v);
+		v_max = fmaxf(v_max, v);
+	}
+	// A margin of a few pixels (float rounding of the clipping and the shader's own mapping).
+	const float margin_u = 4.0f / (float)view->w;
+	const float margin_v = 4.0f / (float)view->h;
+	out_bounds[0] = u_min - margin_u;
+	out_bounds[1] = v_min - margin_v;
+	out_bounds[2] = u_max + margin_u;
+	out_bounds[3] = v_max + margin_v;
+}
+
+/*
+ * A cylinder layer's rectangle in the view: its picture lies between its top and bottom arcs (vertical lines join
+ * them), so the arcs' projections, sampled densely and widened by the largest step between samples (the curve between
+ * two samples stays within it) and 4 pixels, hold it. Everywhere for an infinite radius, a point within 5 cm of the eye
+ * or behind it (a viewer inside a wide curve).
+ */
+static void
+cylinder_view_bounds(const struct xrt_matrix_4x4 *model_to_view,
+                     float radius,
+                     float central_angle,
+                     float aspect_ratio,
+                     const struct xrt_normalized_rect *pre_transform,
+                     const struct render_viewport_data *view,
+                     float out_bounds[4])
+{
+	bounds_everywhere(out_bounds);
+	if (!debug_get_bool_option_layer_culling() || !(radius > 0.0f) || isinf(radius) || !(central_angle > 0.0f) ||
+	    !(aspect_ratio > 0.0f) || pre_transform->w == 0.0f || pre_transform->h == 0.0f || view->w == 0 ||
+	    view->h == 0) {
+		return;
+	}
+
+	const float half_height = 0.5f * radius * central_angle / aspect_ratio;
+	const int steps = 48;
+	float u_min = 1e9f, v_min = 1e9f, u_max = -1e9f, v_max = -1e9f, step_max = 0.0f;
+	for (int edge = 0; edge < 2; edge++) {
+		float u_prev = 0.0f, v_prev = 0.0f;
+		for (int i = 0; i <= steps; i++) {
+			const float phi = central_angle * ((float)i / (float)steps - 0.5f);
+			const struct xrt_vec3 m = {radius * sinf(phi), edge ? half_height : -half_height,
+			                           -radius * cosf(phi)};
+			struct xrt_vec3 p;
+			math_matrix_4x4_transform_vec3(model_to_view, &m, &p);
+			if (p.z > -0.05f) {
+				return;
+			}
+			const float u = (p.x / -p.z - pre_transform->x) / pre_transform->w;
+			const float v = (-(p.y / -p.z) - pre_transform->y) / pre_transform->h;
+			if (i > 0) {
+				step_max = fmaxf(step_max, fmaxf(fabsf(u - u_prev), fabsf(v - v_prev)));
+			}
+			u_prev = u;
+			v_prev = v;
+			u_min = fminf(u_min, u);
+			u_max = fmaxf(u_max, u);
+			v_min = fminf(v_min, v);
+			v_max = fmaxf(v_max, v);
+		}
+	}
+	const float margin_u = step_max + 4.0f / (float)view->w;
+	const float margin_v = step_max + 4.0f / (float)view->h;
+	out_bounds[0] = u_min - margin_u;
+	out_bounds[1] = v_min - margin_v;
+	out_bounds[2] = u_max + margin_u;
+	out_bounds[3] = v_max + margin_v;
+}
+
 /// Data setup for a cylinder layer
 static inline void
 do_cs_cylinder_layer(const struct comp_layer *layer,
@@ -191,6 +363,12 @@ do_cs_cylinder_layer(const struct comp_layer *layer,
 	ubo_data->layers[cur_layer].cylinder_data.aspect_ratio = c->aspect_ratio;
 
 	ubo_data->layers[cur_layer].image_info.color_image_index = cur_image;
+	// RiftLinux, layer culling: the curve's rectangle in this view.
+	struct xrt_matrix_4x4 model_to_view;
+	math_matrix_4x4_multiply(v, &model, &model_to_view);
+	cylinder_view_bounds(&model_to_view, c->radius, c->central_angle, c->aspect_ratio, &ubo_data->pre_transform,
+	                     &ubo_data->view, ubo_data->layers[cur_layer].bounds);
+
 	cur_image++;
 
 	*out_cur_image = cur_image;
@@ -418,6 +596,8 @@ do_cs_quad_layer(const struct comp_layer *layer,
 	ubo_data->layers[cur_layer].quad_normal.val = normal_view_space;
 	ubo_data->layers[cur_layer].inverse_quad_transform = inverse_quad_transform;
 	ubo_data->layers[cur_layer].image_info.color_image_index = cur_image;
+	quad_view_bounds(&plane_transform_view_space, &layer_data->quad.size, &ubo_data->pre_transform, &ubo_data->view,
+	                 ubo_data->layers[cur_layer].bounds);
 	cur_image++;
 
 	*out_cur_image = cur_image;
@@ -689,6 +869,8 @@ comp_render_cs_layer(struct render_compute *render,
 
 	// RiftLinux: each HDR layer's histogram slot, in layer order, the same in every view.
 	int hdr_slot_next = 0;
+	// RiftLinux: the highest slot (plus one) this view counts brightness for; 0: no counting.
+	uint32_t hdr_slots_counted = 0;
 
 	// RiftLinux: the layers that ask for their backdrop blurred (render_backdrop.c); none: all as before.
 	struct render_backdrop_request blur_requests[RENDER_BACKDROP_MAX_BLURS];
@@ -726,6 +908,9 @@ comp_render_cs_layer(struct render_compute *render,
 		if (cur_image + required_image_samplers > render->r->compute.layer.image_array_size) {
 			break;
 		}
+
+		// RiftLinux: everywhere, unless the layer's kind sets its rectangle (quads).
+		bounds_everywhere(ubo_data->layers[cur_layer].bounds);
 
 		switch (data->type) {
 		case XRT_LAYER_CYLINDER:
@@ -829,9 +1014,23 @@ comp_render_cs_layer(struct render_compute *render,
 		memcpy(ubo_data->layers[cur_layer].hdr_params, hdr_params, sizeof(hdr_params));
 		render_compute_hdr_layer(render, &layer->data.hdr, hdr_slot, ubo_data->layers[cur_layer].hdr_source,
 		                         ubo_data->layers[cur_layer].hdr_range);
+		// RiftLinux: the HDR slots this view counts brightness for (the shader's per-workgroup counting).
+		if (ubo_data->layers[cur_layer].hdr_range[3] > 0.0f) {
+			const uint32_t counted = (uint32_t)ubo_data->layers[cur_layer].hdr_range[3];
+			if (counted > hdr_slots_counted) {
+				hdr_slots_counted = counted;
+			}
+		}
 
 		apply_bias_and_scale_from_layer(data, &ubo_data->layers[cur_layer].color_scale,
 		                                &ubo_data->layers[cur_layer].color_bias);
+		// A colour bias adds colour outside the layer's picture too: such a layer is read everywhere.
+		{
+			const struct xrt_colour_rgba_f32 *bias = &ubo_data->layers[cur_layer].color_bias;
+			if (bias->r != 0.0f || bias->g != 0.0f || bias->b != 0.0f || bias->a != 0.0f) {
+				bounds_everywhere(ubo_data->layers[cur_layer].bounds);
+			}
+		}
 
 		// RiftLinux: a quad or cylinder layer asking for its backdrop blurred; the angle in this view's pixels.
 		if (data->backdrop_blur.radians > 0.0f && blur_count < RENDER_BACKDROP_MAX_BLURS &&
@@ -847,6 +1046,8 @@ comp_render_cs_layer(struct render_compute *render,
 			    .saturation = data->backdrop_blur.saturation,
 			    .mask_alpha = data->backdrop_blur.mask_alpha,
 			    .tint = data->backdrop_blur.tint,
+			    .bounds = {ubo_data->layers[cur_layer].bounds[0], ubo_data->layers[cur_layer].bounds[1],
+			               ubo_data->layers[cur_layer].bounds[2], ubo_data->layers[cur_layer].bounds[3]},
 			};
 		}
 
@@ -862,6 +1063,7 @@ comp_render_cs_layer(struct render_compute *render,
 		render_output_settings_get(&rs);
 		ubo_data->layer_count.supersample_filter = rs.supersample_filter ? 1 : 0;
 	}
+	ubo_data->layer_count.hdr_slots_counted = hdr_slots_counted;
 
 	for (uint32_t i = cur_layer; i < RENDER_MAX_LAYERS; i++) {
 		ubo_data->layers[i].layer_data.layer_type = LAYER_COMP_TYPE_NOOP; // Explicit no-op.
@@ -884,6 +1086,7 @@ comp_render_cs_layer(struct render_compute *render,
 		if (out_settings.backdrop_blur &&
 		    render_backdrop_layers(render, view_index, ubo->buffer, src_samplers, src_image_views, used_images,
 		                           blur_requests, blur_count, target_image_view, target_view, do_timewarp)) {
+			render->r->frame_backdrop = true;
 			return;
 		}
 	}
@@ -1014,14 +1217,16 @@ comp_render_cs_dispatch(struct render_compute *render,
 		}
 
 		/*
-		 * Layer squashing.
+		 * Layer squashing (RiftLinux: timed on its own, for the compositor's GPU line every 10 s).
 		 */
+		render_compute_write_timestamp(render, RENDER_TIMESTAMP_LAYERS_START);
 		comp_render_cs_layers( //
 		    render,            //
 		    layers,            //
 		    layer_count,       //
 		    d,                 //
 		    transition_to);    //
+		render_compute_write_timestamp(render, RENDER_TIMESTAMP_LAYERS_END);
 
 		/*
 		 * Distortion.

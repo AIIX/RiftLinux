@@ -36,6 +36,7 @@
 #include <optional>
 #include <stdexcept>
 #include <array>
+#include <set>
 #include <deque>
 #include <map>
 #include <unordered_map>
@@ -364,6 +365,15 @@ public: // Fields
 	//! The probe's last find of the device, in this camera, as where the next look starts; slow thread only.
 	std::optional<xrt_pose> rig_watch_probe_found{};
 	timepoint_ns rig_watch_probe_found_ns{0};
+	//! Per device: this camera's last accepted view of it (time, OpenCV pose in the camera), see CT_OWN_LAST_NS.
+	os::Mutex own_last_lock;
+	std::array<std::pair<timepoint_ns, xrt_pose>, XRT_CONSTELLATION_MAX_DEVICES> own_last{};
+	//! Its placement held before: given at the start or restored from the saved room, so the watch takes it as settled
+	//! (CONSTELLATION_TRACKER_RIG_WATCH_SETTLE).
+	std::atomic<bool> placement_held{false};
+	//! Counts its placements (room's solve, quick placement, the watch, a restore), not level corrections that turn the
+	//! whole rig: the watch's settling starts over on each.
+	std::atomic<uint32_t> placement_generation{0};
 
 	//! When the last blob observation arrived, monotonic, to warn about gaps in delivery.
 	std::atomic<int64_t> last_push_ns{0};
@@ -1274,6 +1284,16 @@ public: // Fields
 		std::vector<xrt_pose> candidates;
 		//! Its pose when it was found moved, to report how far it moved.
 		xrt_pose quarantined_from{};
+		//! Per camera: its placement count as last seen, and the windows passed against it since it was placed
+		//! (CONSTELLATION_TRACKER_RIG_WATCH_SETTLE).
+		std::map<CameraKey, uint32_t> generation;
+		std::map<CameraKey, uint32_t> held_windows;
+		//! The camera being placed again because its placement was still settling: no notices for it.
+		std::optional<CameraKey> quiet;
+		//! Cameras just placed by a refinement: settled once their new placement shows in their solves.
+		std::set<CameraKey> refined;
+		//! Quick placements to refine against the camera placed first (QUICK_STILL), one at a time: camera, anchor.
+		std::deque<std::pair<CameraKey, CameraKey>> refine_queue;
 	} rig_watch;
 
 	/*!
@@ -1320,6 +1340,10 @@ public: // Fields
 		std::map<CameraKey, float> turned_deg;
 		//! Placements decided (OpenXR); all of @ref unplaced in it: ready to apply.
 		std::map<CameraKey, xrt_pose> placed;
+		//! Placements already applied (CONSTELLATION_TRACKER_QUICK_STILL: each as soon as it is decided).
+		std::set<CameraKey> applied;
+		//! The camera applied first: the others are refined against it.
+		std::optional<CameraKey> first_applied;
 		bool ready{false};
 		//! Said once a measuring: no down correction learned yet, so the room's solve places the cameras.
 		bool told_no_correction{false};
@@ -1398,9 +1422,6 @@ public: // Fields
 		uint32_t sequence{0};
 	} recalibration;
 
-#ifdef XRT_FEATURE_RERUN
-	std::unique_ptr<struct RerunContext> rerun_stream{};
-#endif
 
 public: // Methods
 	/*!

@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
+# SPDX-License-Identifier: BSL-1.0
+#
+# Putting the Oculus Rift CV1 on (or picking it up) starts Rift Home, or another application on RiftLinux's own
+# runtime, instead of SteamVR. Enabled by `riftlinux-setup autostart target rift-home` (or `app <command>`), disabled
+# by `riftlinux-setup autostart target steamvr`.
+[Unit]
+Description=Start Rift Home when the Oculus Rift CV1 is put on (RiftLinux)
+Documentation=man:riftlinux-setup(1)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/lib/riftlinux/steamvr/rift-cv1/bin/linux64/riftlinux-headset-watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

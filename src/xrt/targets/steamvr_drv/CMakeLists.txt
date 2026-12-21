@@ -81,6 +81,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	set_target_properties(riftlinux-notices PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PLUGINDIR}")
 	add_dependencies(driver_monado riftlinux-notices)
 
+	# Putting the headset on starts an application on RiftLinux's own runtime (steamvr.start_target "app") without
+	# Steam: the watchdog's headset watch as the user's service, see riftlinux_headset_watch.cpp.
+	add_executable(riftlinux-headset-watch riftlinux_headset_watch.cpp)
+	target_include_directories(
+		riftlinux-headset-watch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../state_trackers/steamvr_drv
+		)
+	target_link_libraries(
+		riftlinux-headset-watch PRIVATE xrt-external-openvr aux_riftlinux xrt-pthreads ${CMAKE_DL_LIBS}
+		)
+	set_target_properties(riftlinux-headset-watch PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PLUGINDIR}")
+	add_dependencies(driver_monado riftlinux-headset-watch)
+
 	# QA: what SteamVR delivers to an application from the controllers (buttons, finger curls), see
 	# riftlinux_input_check.cpp; its actions are in resources/input-check.
 	add_executable(riftlinux-input-check riftlinux_input_check.cpp)

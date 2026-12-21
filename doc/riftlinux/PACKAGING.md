@@ -2,7 +2,7 @@
 
 For distribution and repository maintainers (AUR, Fedora/COPR, openSUSE, Debian/Ubuntu PPAs, NixOS, Gentoo). The goal
 of the project is that installing this one package is all a user does: restart Steam once, plug in the Rift, put it on
-(SteamVR starts), and the headset, sensors and controllers work, as the Oculus software does on Windows. A package
+(SteamVR starts, or Rift Home if the user chose it), and the headset, sensors and controllers work, as the Oculus software does on Windows. A package
 that follows this page gives that; one that leaves out a piece (most often the per-user registration) leaves users
 with a dark headset.
 
@@ -25,7 +25,7 @@ scripts/riftlinux/steamrt-build.sh /path/to/out      # -> /path/to/out/package/r
 scripts/riftlinux/make-packages.sh /path/to/out /path/to/dest
 ```
 
-It builds only the Rift CV1 drivers (`XRT_BUILD_DRIVER_RIFT`, `_RIFT_SENSOR`, UVC; all others off), links Eigen, Ceres,
+It builds only the Rift CV1 drivers (`XRT_BUILD_DRIVER_RIFT`, `_RIFT_SENSOR`, UVC; no other driver is in the source), links Eigen, Ceres,
 hidapi and libjpeg-turbo statically and needs nothing at run time beyond what the Steam Runtime ships. It hardens the
 build as distributions do (`-fstack-protector-strong -fstack-clash-protection -D_FORTIFY_SOURCE=2`, `-z relro -z now`),
 which the SDK's compiler does not do by itself. Where a build
@@ -65,12 +65,13 @@ refuse to install, and `riftlinux-setup register` registers nothing.
 | `/usr/lib/riftlinux/native/` | The own runtime: `monado-service`, `libopenxr_monado.so`, `libmonado.so` (with `monado.h`, for applications that list the runtime's applications and bring one to the front), `openxr_riftlinux.json` (the OpenXR manifest, for `XR_RUNTIME_JSON`) |
 | `/usr/bin/riftlinux-setup` | Python 3 tool: `register` (run by itself, see 3), `check`, `repair`, `direct-mode`, `pair`, `uniformity`, `uninstall`. `uniformity` is the only part that uses the network: when the user switches panel uniformity on (command or Rift tab) and no calibration is there yet, it downloads the headset's factory measurement from Meta once, over HTTPS |
 | `/usr/bin/riftlinux-runtime` | Starts the own runtime (refuses while SteamVR runs); `--stop`, `--status` |
-| `/usr/bin/riftlinux-run` | Runs an OpenXR application on the own runtime, starting it first and stopping it after if it was not running |
+| `/usr/bin/riftlinux-run` | Runs an OpenXR application on the own runtime, starting it first and stopping it after if it was not running; `--xrizer` runs a SteamVR game from Steam's launch options through xrizer |
 | `/usr/share/applications/riftlinux-runtime.desktop` | App menu entry "RiftLinux Runtime" (action "Stop"); "Open With" handler for programs, AppImages, scripts and launchers |
 | `/usr/share/kio/servicemenus/riftlinux-run.desktop` | Dolphin's right-click "Run with the Rift" |
 | `/usr/share/icons/hicolor/256x256/apps/riftlinux.png` | The entries' icon |
 | `/usr/lib/udev/rules.d/70-rift-cv1.rules` | Device access for the user at the machine (`uaccess`), USB power saving off for the Rift's devices (also after the kernel's camera driver takes a sensor), and the trigger that registers the driver when the headset appears |
 | `/usr/lib/systemd/user/riftlinux-register.service` | Oneshot user unit: `riftlinux-setup register --quiet` |
+| `/usr/lib/systemd/user/riftlinux-headset-watch.service` | User unit that starts Rift Home (or another application on the own runtime) when the headset is put on; enabled by `riftlinux-setup autostart target rift-home`, off by default |
 | `/etc/xdg/autostart/riftlinux-register.desktop` | The same at every desktop login (any desktop, also without systemd user units) |
 | `/usr/lib/riftlinux/after-install.sh` | Run as root after installing and after upgrades |
 | `/usr/lib/riftlinux/before-remove.sh` | Run as root before removing (not on upgrades) |

@@ -599,38 +599,6 @@ t_hsv_filter_create(struct xrt_frame_context *xfctx,
  *
  */
 
-/*!
- * @public @memberof xrt_tracked_psmv
- */
-int
-t_psmv_start(struct xrt_tracked_psmv *xtmv);
-
-/*!
- * @public @memberof xrt_tracked_psmv
- */
-int
-t_psmv_create(struct xrt_frame_context *xfctx,
-              struct xrt_colour_rgb_f32 *rgb,
-              struct t_stereo_camera_calibration *data,
-              struct xrt_tracked_psmv **out_xtmv,
-              struct xrt_frame_sink **out_sink);
-
-/*!
- * @public @memberof xrt_tracked_psvr
- */
-int
-t_psvr_start(struct xrt_tracked_psvr *xtvr);
-
-/*!
- * @public @memberof xrt_tracked_psvr
- */
-int
-t_psvr_create(struct xrt_frame_context *xfctx,
-              struct t_stereo_camera_calibration *data,
-              struct xrt_tracked_psvr **out_xtvr,
-              struct xrt_frame_sink **out_sink);
-
-
 
 /*!
  * SLAM prediction type. Naming scheme as follows:

@@ -75,18 +75,6 @@ if(XRT_HAVE_GST)
 	target_link_libraries(st_gui PRIVATE aux_gstreamer)
 endif()
 
-if(XRT_BUILD_DRIVER_DEPTHAI)
-	target_link_libraries(st_gui PRIVATE drv_depthai)
-endif()
-
-if(XRT_BUILD_DRIVER_HANDTRACKING)
-	target_link_libraries(st_gui PRIVATE drv_ht)
-endif()
-
-if(XRT_BUILD_DRIVER_REMOTE)
-	target_link_libraries(st_gui PRIVATE drv_remote)
-endif()
-
 if(XRT_HAVE_SDL2)
 	target_link_libraries(st_gui PUBLIC xrt-external-imgui-sdl2)
 endif()

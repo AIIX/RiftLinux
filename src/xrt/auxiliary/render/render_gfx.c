@@ -1004,6 +1004,11 @@ render_gfx_begin(struct render_gfx *render)
 	    render->r->query_pool,             //
 	    0);                                // query
 
+	// RiftLinux: the graphics path writes only the frame's start and end (the layer pass is timed on the compute
+	// path).
+	render->r->timestamps_written = (1u << RENDER_TIMESTAMP_START) | (1u << RENDER_TIMESTAMP_END);
+	render->r->frame_backdrop = false;
+
 	return true;
 }
 

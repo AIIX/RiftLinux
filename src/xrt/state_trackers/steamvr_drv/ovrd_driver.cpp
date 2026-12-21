@@ -63,6 +63,8 @@ extern "C" {
 #ifdef XRT_OS_LINUX
 #include <dlfcn.h>
 #include <mutex>
+#include <fcntl.h>
+#include <unordered_map>
 #include <optional>
 #include <climits>
 #include <cstdlib>
@@ -426,6 +428,22 @@ floor_watch_head(struct xrt_device *xdev, const struct xrt_space_relation *head)
  * heights over the next seconds (RunFrame). From the tracker's thread, under the notices' lock: nothing here takes
  * the tracker's.
  */
+//! The Rift tab saved or removed the boundary drawn in it (riftlinux-notices "room-reload"): applied from RunFrame.
+static std::atomic<bool> g_room_reload{false};
+
+//! ~/.config/riftlinux/room.json: the boundary drawn in the Rift tab, in SteamVR's room format.
+static std::string
+drawn_room_path()
+{
+	const char *xdg = getenv("XDG_CONFIG_HOME");
+	const char *home = getenv("HOME");
+	const std::string cfg = xdg != nullptr && xdg[0] != '\0' ? xdg : std::string(home != nullptr ? home : "") + "/.config";
+	return cfg + "/riftlinux/room.json";
+}
+
+//! A floor taken from the head's height (not measured): a notice asks to check it, posted from RunFrame.
+static std::atomic<bool> g_floor_check_due{false};
+
 static void
 recalibration_done()
 {
@@ -449,6 +467,9 @@ recalibration_done()
 		g_world_from_driver.floor_m.store(r->floor_m);
 		g_recal.floor_to_save = true;
 		ovrd_log("Sensors measured again: floor %.3f m (was %.3f), %s\n", r->floor_m, before, r->how.c_str());
+		if (!r->sensors_agree) {
+			g_floor_check_due.store(true);
+		}
 		return;
 	}
 	ovrd_log("Sensors measured again: a sensor moved up or down; the floor follows from your head's height in %.0f s\n",
@@ -609,9 +630,18 @@ apply_pose(struct xrt_space_relation *rel, vr::DriverPose_t *m_pose)
 	} else {
 	}
 
-	if ((rel->relation_flags & XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT) != 0) {
+	/*
+	 * The pose is kept from frame to frame (a position not tracked stays where it was last seen). A velocity not
+	 * known this frame, or with the position held, is none: the one kept from before the controller was lost made
+	 * SteamVR predict the held hand onward along its last swing, and games that read a hand's velocity (throwing,
+	 * moving by the hands) saw a frozen hand moving fast until it was found again.
+	 */
+	if ((rel->relation_flags & XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT) != 0 &&
+	    (rel->relation_flags & XRT_SPACE_RELATION_POSITION_TRACKED_BIT) != 0) {
 		// linear velocity in world space
 		copy_vec3(&rel->linear_velocity, m_pose->vecVelocity);
+	} else {
+		m_pose->vecVelocity[0] = m_pose->vecVelocity[1] = m_pose->vecVelocity[2] = 0.0;
 	}
 
 	if ((rel->relation_flags & XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT) != 0) {
@@ -635,6 +665,8 @@ apply_pose(struct xrt_space_relation *rel, vr::DriverPose_t *m_pose)
 
 			copy_vec3(&vel, m_pose->vecAngularVelocity);
 		}
+	} else {
+		m_pose->vecAngularVelocity[0] = m_pose->vecAngularVelocity[1] = m_pose->vecAngularVelocity[2] = 0.0;
 	}
 }
 
@@ -868,6 +900,8 @@ static bool
 user_room_complete();
 static std::string
 default_room_json();
+static std::string
+read_small_file(const std::string &path);
 #endif
 
 class CDeviceDriver_Monado_Controller : public vr::ITrackedDeviceServerDriver
@@ -1890,6 +1924,48 @@ audio_log(const std::string &line)
 class CDeviceDriver_Monado : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponent
 {
 public:
+	/*!
+	 * SteamVR's room from the driver: the boundary drawn in the Rift tab (room.json), its walls shown; else, without a
+	 * room the user set up in SteamVR, a standing room of 2 x 2 m with its walls hidden. SteamVR keeps a driver's room
+	 * as the driver's (a commit to it is not saved), so the drawn one is kept here. @p live: changed while SteamVR runs.
+	 */
+	void
+	ApplyRoom(bool live)
+	{
+#ifdef XRT_OS_LINUX
+		if (m_ulPropertyContainer == vr::k_ulInvalidPropertyContainer) {
+			return;
+		}
+		const std::string drawn = read_small_file(drawn_room_path());
+		if (drawn.find("collision_bounds") != std::string::npos) {
+			vr::VRProperties()->SetStringProperty(m_ulPropertyContainer, vr::Prop_DriverProvidedChaperoneJson_String,
+			                                      drawn.c_str());
+			vr::VRProperties()->SetBoolProperty(m_ulPropertyContainer,
+			                                    vr::Prop_DriverProvidedChaperoneVisibility_Bool, true);
+			ovrd_log("Room: the boundary drawn in the Rift tab%s, its walls shown\n", live ? " (just now)" : "");
+		} else if (live || !user_room_complete()) {
+			vr::VRProperties()->SetStringProperty(m_ulPropertyContainer, vr::Prop_DriverProvidedChaperoneJson_String,
+			                                      default_room_json().c_str());
+			vr::VRProperties()->SetBoolProperty(m_ulPropertyContainer,
+			                                    vr::Prop_DriverProvidedChaperoneVisibility_Bool, false);
+			ovrd_log("Room: none drawn%s; the driver gives SteamVR a standing room (2 x 2 m, walls hidden)\n",
+			         live ? " (removed)" : "");
+		}
+#else
+		(void)live;
+#endif
+	}
+
+	//! A room set up while SteamVR runs: its walls shown (the driver's own room had them hidden).
+	void
+	ShowRoomWalls()
+	{
+		if (m_ulPropertyContainer != vr::k_ulInvalidPropertyContainer) {
+			vr::VRProperties()->SetBoolProperty(m_ulPropertyContainer, vr::Prop_DriverProvidedChaperoneVisibility_Bool,
+			                                    true);
+		}
+	}
+
 	CDeviceDriver_Monado(struct xrt_instance *xinst, struct xrt_device *xdev) : m_xdev(xdev)
 	{
 		//! @todo latency
@@ -2100,13 +2176,7 @@ CDeviceDriver_Monado::Activate(vr::TrackedDeviceIndex_t unObjectId)
 	 * No Room Setup needed: without a room of the user's own, the driver gives SteamVR one, as SteamVR's Oculus
 	 * driver gives it the Guardian on Windows. Its walls are not real ones, so they are not shown.
 	 */
-	if (!user_room_complete()) {
-		vr::VRProperties()->SetStringProperty(m_ulPropertyContainer, vr::Prop_DriverProvidedChaperoneJson_String,
-		                                      default_room_json().c_str());
-		vr::VRProperties()->SetBoolProperty(m_ulPropertyContainer, vr::Prop_DriverProvidedChaperoneVisibility_Bool,
-		                                    false);
-		ovrd_log("Room: none set up; the driver gives SteamVR a standing room (2 x 2 m, walls hidden)\n");
-	}
+	ApplyRoom(false);
 #endif
 
 #ifdef XRT_OS_LINUX
@@ -2589,6 +2659,8 @@ static struct
 	//! Notices about the picture, posted at start while the headset may still lie on the desk: shown again the first
 	//! time it is put on.
 	std::vector<std::string> on_put_on;
+	//! Said this SteamVR run: putting the headset on did not start Rift Home, as SteamVR holds it.
+	bool rift_home_not_started_said = false;
 } g_notices;
 
 static std::string
@@ -2755,41 +2827,73 @@ default_room_json()
 	       "\"standing\":{\"translation\":[0,0,0],\"yaw\":0},\"universeID\":\"2\"}]}";
 }
 
-//! OpenXR games find SteamVR (else they open on the monitor): set it as the active runtime when none is set.
-static void
-openxr_runtime_default()
+//! Whether an OpenXR runtime named @p name (active_runtime.json, active_runtime.i686.json) is set system-wide.
+static bool
+openxr_system_runtime(const std::string &name)
 {
-	const char *home = getenv("HOME");
-	const char *xdg = getenv("XDG_CONFIG_HOME");
-	const std::string cfg = xdg != nullptr && xdg[0] != '\0' ? xdg : std::string(home != nullptr ? home : "") + "/.config";
-	const std::string user = cfg + "/openxr/1/active_runtime.json";
 	struct stat st;
-	if (lstat(user.c_str(), &st) == 0) {
-		return; // The user's choice (or a dangling one: also theirs).
-	}
 	const char *dirs = getenv("XDG_CONFIG_DIRS");
 	std::string list = dirs != nullptr && dirs[0] != '\0' ? dirs : "/etc/xdg";
 	size_t start = 0;
 	while (start <= list.size()) {
 		size_t end = list.find(':', start);
 		std::string d = list.substr(start, end == std::string::npos ? std::string::npos : end - start);
-		if (!d.empty() && stat((d + "/openxr/1/active_runtime.json").c_str(), &st) == 0) {
-			return; // A system-wide runtime.
+		if (!d.empty() && stat((d + "/openxr/1/" + name).c_str(), &st) == 0) {
+			return true;
 		}
 		if (end == std::string::npos) {
 			break;
 		}
 		start = end + 1;
 	}
-	const std::string steamxr = steamvr_install_dir() + "/steamxr_linux64.json";
-	if (stat(steamxr.c_str(), &st) != 0) {
+	return false;
+}
+
+//! Whether @p a and @p b are the same file (links followed).
+static bool
+same_file(const std::string &a, const std::string &b)
+{
+	struct stat sa;
+	struct stat sb;
+	return stat(a.c_str(), &sa) == 0 && stat(b.c_str(), &sb) == 0 && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+/*!
+ * OpenXR games find SteamVR (else they open on the monitor): set it as the active runtime when none is set. SteamVR also
+ * checks the 32-bit runtime (active_runtime.i686.json) and otherwise warns that it is not the default OpenXR runtime:
+ * when the 64-bit runtime is SteamVR's and no 32-bit one is set, SteamVR's 32-bit one is set as well.
+ */
+static void
+openxr_runtime_default()
+{
+	const char *home = getenv("HOME");
+	const char *xdg = getenv("XDG_CONFIG_HOME");
+	const std::string cfg = xdg != nullptr && xdg[0] != '\0' ? xdg : std::string(home != nullptr ? home : "") + "/.config";
+	const std::string dir = cfg + "/openxr/1";
+	const std::string steamvr = steamvr_install_dir();
+	const std::string user64 = dir + "/active_runtime.json";
+	const std::string steamxr64 = steamvr + "/steamxr_linux64.json";
+	struct stat st;
+	// An existing one is the user's choice (a dangling one too), and a system-wide one is the system's.
+	if (lstat(user64.c_str(), &st) != 0) {
+		if (openxr_system_runtime("active_runtime.json") || stat(steamxr64.c_str(), &st) != 0) {
+			return;
+		}
+		mkdir((cfg + "/openxr").c_str(), 0755);
+		mkdir(dir.c_str(), 0755);
+		if (symlink(steamxr64.c_str(), user64.c_str()) != 0) {
+			return;
+		}
+		ovrd_log("OpenXR: no runtime was set; SteamVR set (%s)\n", steamxr64.c_str());
+	}
+	const std::string user32 = dir + "/active_runtime.i686.json";
+	const std::string steamxr32 = steamvr + "/steamxr_linux32.json";
+	if (lstat(user32.c_str(), &st) == 0 || openxr_system_runtime("active_runtime.i686.json") ||
+	    !same_file(user64, steamxr64) || stat(steamxr32.c_str(), &st) != 0) {
 		return;
 	}
-	const std::string dir = cfg + "/openxr/1";
-	mkdir((cfg + "/openxr").c_str(), 0755);
-	mkdir(dir.c_str(), 0755);
-	if (symlink(steamxr.c_str(), user.c_str()) == 0) {
-		ovrd_log("OpenXR: no runtime was set; SteamVR set (%s)\n", steamxr.c_str());
+	if (symlink(steamxr32.c_str(), user32.c_str()) == 0) {
+		ovrd_log("OpenXR: the 32-bit runtime was not set; SteamVR's set as well (%s)\n", steamxr32.c_str());
 	}
 }
 
@@ -3144,6 +3248,11 @@ static void
 floor_run_frame()
 {
 	std::optional<float> save_floor;
+	// A floor taken from the head's height, not measured: the user is asked to check it (not under a lock).
+	if (g_floor_check_due.exchange(false)) {
+		u_notice_post(U_NOTICE_CALIBRATION, "floor-check", 0);
+		ovrd_log("Floor: taken from your head's height, not measured: asking to check it (Set floor)\n");
+	}
 	std::optional<float> save_eye;
 	{
 		std::lock_guard<std::mutex> lock(g_recal.lock);
@@ -3153,6 +3262,9 @@ floor_run_frame()
 			g_world_from_driver.floor_m.store(r->floor_m);
 			g_recal.floor_to_save = true;
 			ovrd_log("Sensors measured again: floor %.3f m (was %.3f), %s\n", r->floor_m, before, r->how.c_str());
+			if (!r->sensors_agree) {
+				g_floor_check_due.store(true);
+			}
 		}
 		if (g_recal.floor_to_save) {
 			g_recal.floor_to_save = false;
@@ -3263,6 +3375,22 @@ notices_spawn_locked()
 	posix_spawn_file_actions_t actions;
 	posix_spawn_file_actions_init(&actions);
 	posix_spawn_file_actions_adddup2(&actions, sv[1], STDIN_FILENO);
+	/*
+	 * Its own messages (the Rift tab, the boundary being drawn) in ~/.cache/riftlinux/notices.log, anew at each start:
+	 * left to SteamVR's stderr they were kept nowhere. riftlinux-setup report includes it.
+	 */
+	{
+		const char *xdg_cache = getenv("XDG_CACHE_HOME");
+		const char *home_dir = getenv("HOME");
+		const std::string cache = xdg_cache != nullptr && xdg_cache[0] != '\0'
+		                              ? std::string(xdg_cache)
+		                              : std::string(home_dir != nullptr ? home_dir : "/tmp") + "/.cache";
+		const std::string log_dir = cache + "/riftlinux";
+		mkdir(cache.c_str(), 0700);
+		mkdir(log_dir.c_str(), 0700);
+		posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, (log_dir + "/notices.log").c_str(),
+		                                 O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	}
 	char *argv[] = {helper.data(), vrclient.data(), panels.data(), nullptr};
 	pid_t pid = 0;
 	const int rc = posix_spawn(&pid, helper.c_str(), &actions, nullptr, argv, environ);
@@ -3411,6 +3539,25 @@ notices_on_put_on()
 		notices_show_locked(name);
 	}
 	g_notices.on_put_on.clear();
+
+	// Putting the headset on starts Rift Home (steamvr.start_target "app", RiftLinux's headset watch); while
+	// SteamVR holds the headset it did not: said once a SteamVR run.
+	if (g_notices.enabled && !g_notices.rift_home_not_started_said) {
+		cJSON *settings = riftlinux_settings_load();
+		const cJSON *steamvr = cJSON_GetObjectItemCaseSensitive(settings, "steamvr");
+		const cJSON *target = cJSON_GetObjectItemCaseSensitive(steamvr, "start_target");
+		const cJSON *app = cJSON_GetObjectItemCaseSensitive(steamvr, "start_app");
+		const bool rift_home = cJSON_IsString(target) && strcmp(target->valuestring, "app") == 0 &&
+		                       (!cJSON_IsString(app) || strcmp(app->valuestring, "rift-home-start") == 0);
+		cJSON_Delete(settings);
+		if (rift_home) {
+			g_notices.rift_home_not_started_said = true;
+			ovrd_log(
+			    "Notices: putting the headset on starts Rift Home, but SteamVR holds the headset: said "
+			    "so\n");
+			notices_show_locked("rifthome-not-started");
+		}
+	}
 }
 
 /*
@@ -3732,6 +3879,14 @@ riftlinux_helper_poll()
 				ovrd_log("Rift panel: IPD follows the headset's slider\n");
 			} else {
 				ovrd_log("Rift panel: IPD set by hand to %.1f mm\n", mm);
+			}
+		} else if (line == "room-reload") {
+			g_room_reload.store(true);
+		} else if (line == "dashboard-close") {
+			// The Rift tab asks (drawing the boundary): SteamVR's dashboard closed as the Oculus button closes it.
+			if (g_dashboard_visible.load()) {
+				g_dashboard_toggle_until_ns.store(os_monotonic_get_ns() + 120 * U_TIME_1MS_IN_NS);
+				ovrd_log("Rift panel: closing the dashboard (drawing the boundary)\n");
 			}
 		} else if (line == "floor") {
 			g_world_from_driver.floor_request.store(true);
@@ -4059,12 +4214,178 @@ direct_mode_compositor_start(struct xrt_device *head, int64_t init_start_ns, flo
 	return st->xsysc;
 }
 
+/*!
+ * Monado's own log into SteamVR's vrserver.txt, where users' logs come from: without it the tracker's and the Rift
+ * driver's messages (why the sensors are measured again, why a sensor counts as moved, the wear sensor and IPD
+ * slider) went to the driver's stderr, which SteamVR does not keep. Warnings and errors from everywhere, and the info
+ * of the Rift driver and the tracker; one source line at most every 5 s (the ones left out are counted).
+ */
+static void
+ovrd_u_log_sink(const char *file,
+                int line,
+                const char *func,
+                enum u_logging_level level,
+                const char *format,
+                va_list args,
+                void *data)
+{
+	(void)func;
+	(void)data;
+	if (level < U_LOGGING_INFO || file == nullptr) {
+		return;
+	}
+	const bool ours = strstr(file, "drivers/rift") != nullptr || strstr(file, "tracking/constellation") != nullptr;
+	if (level == U_LOGGING_INFO && !ours) {
+		return;
+	}
+	static std::mutex lock;
+	static std::unordered_map<std::string, std::pair<int64_t, uint32_t>> seen;
+	const int64_t now_ns = os_monotonic_get_ns();
+	uint32_t left_out = 0;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		const char *base = strrchr(file, '/');
+		auto &entry = seen[std::string(base != nullptr ? base + 1 : file) + ":" + std::to_string(line)];
+		if (entry.first != 0 && now_ns - entry.first < 5LL * U_TIME_1S_IN_NS) {
+			entry.second++;
+			return;
+		}
+		left_out = entry.second;
+		entry = {now_ns, 0};
+	}
+	char buf[900];
+	va_list copy;
+	va_copy(copy, args);
+	vsnprintf(buf, sizeof(buf), format, copy);
+	va_end(copy);
+	size_t n = strlen(buf);
+	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
+		buf[--n] = '\0';
+	}
+	const char *kind = level >= U_LOGGING_ERROR ? "error" : level == U_LOGGING_WARN ? "warning" : "info";
+	if (left_out > 0) {
+		ovrd_log("monado %s: %s (and %u more like it in the last seconds)\n", kind, buf, left_out);
+	} else {
+		ovrd_log("monado %s: %s\n", kind, buf);
+	}
+}
+
+#ifdef XRT_OS_LINUX
+/*!
+ * RiftLinux's own runtime (monado-service, as Rift Home starts it) by its program, also after an update replaced it
+ * ("... (deleted)") or when a capability hides the link (then its name and command line); 0 when none runs.
+ */
+static pid_t
+own_runtime_pid()
+{
+	DIR *proc = opendir("/proc");
+	if (proc == nullptr) {
+		return 0;
+	}
+	pid_t found = 0;
+	struct dirent *entry;
+	while (found == 0 && (entry = readdir(proc)) != nullptr) {
+		if (entry->d_name[0] < '0' || entry->d_name[0] > '9') {
+			continue;
+		}
+		const std::string dir = std::string("/proc/") + entry->d_name;
+		char exe[PATH_MAX];
+		const ssize_t len = readlink((dir + "/exe").c_str(), exe, sizeof(exe) - 1);
+		std::string program;
+		if (len > 0) {
+			exe[len] = '\0';
+			program = exe;
+			const std::string deleted = " (deleted)";
+			if (program.size() > deleted.size() &&
+			    program.compare(program.size() - deleted.size(), deleted.size(), deleted) == 0) {
+				program.resize(program.size() - deleted.size());
+			}
+		} else if (rl::watchdog::read_text(dir + "/comm", 64).rfind("monado-service", 0) == 0) {
+			const std::string cmdline = rl::watchdog::read_text(dir + "/cmdline", 4096);
+			program = cmdline.substr(0, cmdline.find('\0'));
+		}
+		const std::string name = "/monado-service";
+		if (program.size() > name.size() &&
+		    program.compare(program.size() - name.size(), name.size(), name) == 0 &&
+		    program.find("riftlinux") != std::string::npos) {
+			found = (pid_t)atoi(entry->d_name);
+		}
+	}
+	closedir(proc);
+	return found;
+}
+
+//! Steam's graphics driver check (d3ddriverquery through Proton) is running: it starts SteamVR for nobody.
+static bool
+steam_driver_check_running()
+{
+	DIR *proc = opendir("/proc");
+	if (proc == nullptr) {
+		return false;
+	}
+	bool found = false;
+	struct dirent *entry;
+	while (!found && (entry = readdir(proc)) != nullptr) {
+		if (entry->d_name[0] < '0' || entry->d_name[0] > '9') {
+			continue;
+		}
+		std::string cmdline = rl::watchdog::read_text(std::string("/proc/") + entry->d_name + "/cmdline", 4096);
+		for (char &c : cmdline) {
+			c = (char)tolower((unsigned char)c);
+		}
+		found = cmdline.find("d3ddriverquery") != std::string::npos;
+	}
+	closedir(proc);
+	return found;
+}
+
+/*!
+ * SteamVR started by hand while RiftLinux's own runtime runs (Rift Home open): the newest choice wins, so the runtime
+ * is asked to stop as riftlinux-runtime --stop does (Ctrl+C, then end after 10 s) and SteamVR takes the headset. The
+ * watchdog never starts SteamVR while the runtime runs (the runtime says so in the headset instead), and SteamVR
+ * started by Steam's graphics driver check is not the user's: the runtime is left alone then.
+ */
+static void
+take_headset_from_own_runtime()
+{
+	const pid_t pid = own_runtime_pid();
+	if (pid == 0) {
+		return;
+	}
+	if (steam_driver_check_running()) {
+		ovrd_log(
+		    "RiftLinux's own runtime (process %d) holds the headset, and Steam's graphics driver check started "
+		    "SteamVR: the runtime is left as it is\n",
+		    (int)pid);
+		return;
+	}
+	ovrd_log(
+	    "RiftLinux's own runtime (process %d, Rift Home or another OpenXR application) holds the headset and "
+	    "SteamVR was started: stopping the runtime so SteamVR takes the headset\n",
+	    (int)pid);
+	kill(pid, SIGINT);
+	for (int i = 0; i < 100 && kill(pid, 0) == 0; i++) {
+		os_nanosleep(100 * U_TIME_1MS_IN_NS);
+	}
+	if (kill(pid, 0) == 0) {
+		ovrd_log("The runtime did not stop in 10 s: ending it\n");
+		kill(pid, SIGTERM);
+		for (int i = 0; i < 30 && kill(pid, 0) == 0; i++) {
+			os_nanosleep(100 * U_TIME_1MS_IN_NS);
+		}
+	}
+	ovrd_log(kill(pid, 0) == 0 ? "The runtime is still running: the headset may not be free\n"
+	                           : "The runtime stopped: the headset is free\n");
+}
+#endif
+
 vr::EVRInitError
 CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
 {
 
 	VR_INIT_SERVER_DRIVER_CONTEXT(pDriverContext);
 	ovrd_log_init(vr::VRDriverLog());
+	u_log_set_sink(ovrd_u_log_sink, nullptr);
 
 	ovrd_log("Initializing Monado driver\n");
 	const int64_t init_start_ns = os_monotonic_get_ns();
@@ -4099,6 +4420,9 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
 
 	// Before the devices: the tracker may have something to say right away (placing the sensors).
 	notices_start();
+
+	// Before the devices: the headset taken from RiftLinux's own runtime when SteamVR was started by hand.
+	take_headset_from_own_runtime();
 #endif
 
 	//! @todo instance initialization is difficult to replicate
@@ -4290,6 +4614,8 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
 		    {"motion_subpixel", "XRT_COMPOSITOR_MOTION_SUBPIXEL"},
 		    {"scratch_headroom", "XRT_COMPOSITOR_SCRATCH_HEADROOM"},
 		    {"supersample_filter", "XRT_COMPOSITOR_SUPERSAMPLE_FILTER"},
+		    // The display's refresh from a display event every frame (true) or from the flips (false, default).
+		    {"vblank_events", "XRT_COMPOSITOR_VBLANK_EVENTS"},
 		    {"motion_capture", "XRT_COMPOSITOR_MOTION_CAPTURE"},
 		    {"motion_capture_start", "XRT_COMPOSITOR_MOTION_CAPTURE_START"},
 		    {"motion_test_half", "XRT_COMPOSITOR_MOTION_TEST_HALF"},
@@ -4386,40 +4712,11 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
 		setenv("RIFT_DISPLAY_OFF_UNWORN_MS", "90000", 1);
 		g_report_worn.store(true);
 	}
-	/*
-	 * diagnostics.record (settings.json): the tracker's and the headset's info lines into SteamVR's log and a
-	 * recording of the session (the cameras' blobs, solves, IMU, output poses) into diagnostics.dir (default the
-	 * cache folder's riftlinux, which SteamVR's container shares), so a session that goes wrong can be replayed and
-	 * understood. Off by default (about 3 MB a second).
-	 */
+	// diagnostics.record: the info logs and a recording of the session (rl::settings::diagnostics_to_env).
 	{
 		cJSON *settings = riftlinux_settings_load();
-		const cJSON *diag = cJSON_GetObjectItemCaseSensitive(settings, "diagnostics");
-		const cJSON *record = cJSON_GetObjectItemCaseSensitive(diag, "record");
-		if (cJSON_IsTrue(record)) {
-			const cJSON *dir = cJSON_GetObjectItemCaseSensitive(diag, "dir");
-			std::string where;
-			if (cJSON_IsString(dir)) {
-				where = dir->valuestring;
-			} else {
-				const char *cache = getenv("XDG_CACHE_HOME");
-				const char *home = getenv("HOME");
-				where = std::string(cache != nullptr && cache[0] != '\0' ? cache
-				                    : home != nullptr                     ? std::string(home) + "/.cache"
-				                                                          : std::string("/tmp")) +
-				        "/riftlinux";
-				// Its parent exists; the folder itself may not yet (the driver's socket makes it later).
-				mkdir(where.c_str(), 0700);
-			}
-			char stamp[32];
-			const time_t now = time(nullptr);
-			struct tm tm_now;
-			localtime_r(&now, &tm_now);
-			strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm_now);
-			const std::string file = where + "/riftlinux-" + stamp + ".ctdata";
-			setenv("CONSTELLATION_TRACKER_DATA_RECORDER_OUTPUT", file.c_str(), 0);
-			setenv("CONSTELLATION_TRACKER_LOG", "info", 0);
-			setenv("RIFT_LOG", "info", 0);
+		const std::string file = rl::settings::diagnostics_to_env(settings);
+		if (!file.empty()) {
 			ovrd_log("Diagnostics: the tracker's and the headset's info log, the session recorded to %s\n",
 			         file.c_str());
 		}
@@ -4561,6 +4858,8 @@ CServerDriver_Monado::Init(vr::IVRDriverContext *pDriverContext)
 void
 CServerDriver_Monado::Cleanup()
 {
+	// SteamVR's log goes with the driver: Monado's log no longer sent there.
+	u_log_set_sink(nullptr, nullptr);
 #ifdef XRT_OS_LINUX
 	// Before direct mode goes: the socket's descriptions are handed to it.
 	ovrd_socket_stop();
@@ -4850,6 +5149,9 @@ CServerDriver_Monado::RunFrame()
 	}
 #ifdef XRT_OS_LINUX
 	menu_run_frame(os_monotonic_get_ns());
+	if (g_room_reload.exchange(false) && m_MonadoDeviceDriver != NULL) {
+		m_MonadoDeviceDriver->ApplyRoom(true);
+	}
 #endif
 
 	// https://github.com/ValveSoftware/openvr/issues/719#issuecomment-358038640
@@ -4874,7 +5176,19 @@ CServerDriver_Monado::RunFrame()
 
 		case vr::VREvent_TrackedDeviceRoleChanged:
 			// device roles are for legacy input
-		case vr::VREvent_ChaperoneUniverseHasChanged: break;
+		case vr::VREvent_ChaperoneUniverseHasChanged:
+		case vr::VREvent_ChaperoneRoomSetupCommitted:
+#ifdef XRT_OS_LINUX
+			/*
+			 * A room set up while SteamVR runs (the Rift tab's Boundary card, SteamVR's Room Setup): the driver's
+			 * own room had its walls hidden, which would keep the new walls hidden until the next start.
+			 */
+			if (m_MonadoDeviceDriver != NULL && user_room_complete()) {
+				m_MonadoDeviceDriver->ShowRoomWalls();
+				ovrd_log("Room: the user's own set up now (boundary drawn): its walls are shown\n");
+			}
+#endif
+			break;
 		// Which process connects and quits when: SteamVR's shutdown order (its compositor's exit crash, README).
 		case vr::VREvent_Quit:
 		case vr::VREvent_ProcessQuit:

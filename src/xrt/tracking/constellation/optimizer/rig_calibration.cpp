@@ -22,9 +22,6 @@
 #include "ceres/problem.h"
 #include "ceres/solver.h"
 
-#ifdef XRT_FEATURE_RERUN
-#include "rig_calibration_rerun.hpp"
-#endif
 
 #include "rig_calibration.hpp"
 #include "internal_math.hpp"
@@ -44,10 +41,6 @@ namespace {
 
 DEBUG_GET_ONCE_LOG_OPTION(rig_calibration_log, "T_OFFLINE_SENSOR_CALIBRATION_LOG", U_LOGGING_WARN)
 DEBUG_GET_ONCE_BOOL_OPTION(rig_calibration_check_jacobian, "T_OFFLINE_SENSOR_CALIBRATION_CHECK_JACOBIAN", false)
-DEBUG_GET_ONCE_BOOL_OPTION(rig_calibration_enable_rerun, "T_OFFLINE_SENSOR_CALIBRATION_RERUN_ENABLE", false)
-#ifdef XRT_FEATURE_RERUN
-DEBUG_GET_ONCE_BOOL_OPTION(rig_calibration_rerun_spawn, "T_OFFLINE_SENSOR_CALIBRATION_RERUN_SPAWN", true)
-#endif // XRT_FEATURE_RERUN
 
 /*
  * The camera timestamp offset sweep.
@@ -1180,21 +1173,6 @@ RigCalibration::RigCalibration() : log_level(debug_get_log_option_rig_calibratio
 	    .disabled = false,
 	};
 
-	if (debug_get_bool_option_rig_calibration_enable_rerun()) {
-#ifdef XRT_FEATURE_RERUN
-		this->rerun_context = std::make_unique<RerunContext>();
-		RS_INFO(this, "Offline sensor calibration Rerun stream enabled");
-
-		if (debug_get_bool_option_rig_calibration_rerun_spawn()) {
-			this->rerun_context->spawnViewer();
-		} else {
-			this->rerun_context->stream->connect_grpc().exit_on_failure();
-		}
-#else
-		RS_ERROR(this, "Rerun stream requested but XRT_FEATURE_RERUN is not enabled");
-#endif
-	}
-
 	u_var_add_root(this, "Room Setup", true);
 	u_var_add_log_level(this, &this->log_level, "Log Level");
 	u_var_add_bool(this, &this->collecting_data, "Collecting Data");
@@ -1660,11 +1638,6 @@ RigCalibration::optimize(CalibrationResult &out_result)
 		         camera.Tcv_world_cam.orientation.w);                                               //
 	}
 
-#ifdef XRT_FEATURE_RERUN
-	if (this->rerun_context) {
-		this->rerun_context->logResult(result);
-	}
-#endif
 
 	/*
 	 * A converged solve can still be wrong. False correspondences or a camera/IMU timing error leave the factors

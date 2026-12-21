@@ -32,6 +32,7 @@
 #include "tracking/t_dead_reckoning.h"
 
 #include "util/u_debug.h"
+#include "util/u_file.h"
 #include "util/u_device.h"
 #include "util/u_distortion_mesh.h"
 #include "util/u_logging.h"
@@ -80,6 +81,8 @@ DEBUG_GET_ONCE_NUM_OPTION(rift_display_brightness, "RIFT_DISPLAY_BRIGHTNESS", 25
 #define RIFT_CV1_PERSISTENCE_ROWS 264
 //! How long the CV1 has to lie unworn before its panel goes off, see rift_cv1_update_display_power; negative: never.
 DEBUG_GET_ONCE_NUM_OPTION(rift_display_off_unworn_ms, "RIFT_DISPLAY_OFF_UNWORN_MS", 5000)
+//! The IPD slider read through rift_ipd_filter.h (false: every change of 0.1 mm counts at once, as before).
+DEBUG_GET_ONCE_BOOL_OPTION(rift_ipd_filter, "RIFT_IPD_FILTER", true)
 /*
  * Not worn (headset.not_worn): "black" (the default) keeps the display on and has the compositor show pure black, and
  * switches it off only after RIFT_DISPLAY_BLACK_THEN_OFF_MIN minutes black (negative: never); "off" switches it off. Switched off,
@@ -103,6 +106,8 @@ DEBUG_GET_ONCE_NUM_OPTION(rift_wear_worn_above, "RIFT_WEAR_WORN_ABOVE", 30)
 DEBUG_GET_ONCE_NUM_OPTION(rift_wear_unworn_below, "RIFT_WEAR_UNWORN_BELOW", 15)
 DEBUG_GET_ONCE_BOOL_OPTION(rift_wear_by_motion, "RIFT_WEAR_BY_MOTION", true)
 DEBUG_GET_ONCE_NUM_OPTION(rift_wear_by_motion_after_s, "RIFT_WEAR_BY_MOTION_AFTER_S", 20)
+//! A wear sensor that reads low on a face learns this headset's own limits (rift_wear_learn.h).
+DEBUG_GET_ONCE_BOOL_OPTION(rift_wear_learn, "RIFT_WEAR_LEARN", true)
 //! The panel stays on this long after start, worn or not, so the compositor finds the display.
 #define RIFT_DISPLAY_ON_AT_START_NS (30LL * U_TIME_1S_IN_NS)
 //! Apply the HMD accelerometer's factory matrix as well as its offset, see where it's applied for why it's off.
@@ -431,6 +436,83 @@ rift_ipd_test_raw(struct rift_hmd *hmd, timepoint_ns now_ns)
 }
 
 /*!
+ * This headset's own wear sensor limits (rift_wear_learn.h), kept per headset in the config dir as
+ * rift/wear_<serial>.json.
+ */
+static void
+rift_wear_file_name(const struct rift_hmd *hmd, char *out, size_t size)
+{
+	snprintf(out, size, "wear_%s.json", hmd->base.serial);
+	for (char *c = out; *c != '\0'; c++) {
+		if (*c == '/' || *c == ' ') {
+			*c = '_';
+		}
+	}
+}
+
+static void
+rift_wear_save(struct rift_hmd *hmd)
+{
+	char name[XRT_DEVICE_NAME_LEN + 16];
+	rift_wear_file_name(hmd, name, sizeof(name));
+	FILE *f = u_file_open_file_in_config_dir_subpath("rift", name, "w");
+	if (f == NULL) {
+		HMD_WARN(hmd, "Wear sensor: could not save this headset's limits (%s)", name);
+		return;
+	}
+	const struct rift_wear_learn *l = &hmd->wear_learn;
+	fprintf(f,
+	        "{\n\t\"serial\": \"%s\",\n\t\"rest\": %d,\n\t\"worn\": %d,\n\t\"worn_above\": %d,\n"
+	        "\t\"unworn_below\": %d\n}\n",
+	        hmd->base.serial, l->rest_level, l->worn_level, l->worn_above, l->unworn_below);
+	fclose(f);
+}
+
+static int
+rift_wear_json_int(const char *buf, const char *key)
+{
+	const char *p = strstr(buf, key);
+	int v = -1;
+	if (p == NULL || sscanf(p + strlen(key), " : %d", &v) != 1) {
+		return -1;
+	}
+	return v;
+}
+
+static void
+rift_wear_load(struct rift_hmd *hmd)
+{
+	char name[XRT_DEVICE_NAME_LEN + 16];
+	rift_wear_file_name(hmd, name, sizeof(name));
+	FILE *f = u_file_open_file_in_config_dir_subpath("rift", name, "r");
+	if (f == NULL) {
+		return;
+	}
+	char buf[512];
+	const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = '\0';
+	const int rest = rift_wear_json_int(buf, "\"rest\"");
+	const int worn = rift_wear_json_int(buf, "\"worn\"");
+	const int above = rift_wear_json_int(buf, "\"worn_above\"");
+	const int below = rift_wear_json_int(buf, "\"unworn_below\"");
+	if (rest < 0 || below <= rest || above <= below || worn < above || worn >= RIFT_WEAR_LEARN_BINS) {
+		HMD_WARN(hmd, "Wear sensor: %s not usable, ignored", name);
+		return;
+	}
+	struct rift_wear_learn *l = &hmd->wear_learn;
+	l->have = true;
+	l->rest_level = rest;
+	l->worn_level = worn;
+	l->worn_above = above;
+	l->unworn_below = below;
+	hmd->wear.worn_above = above;
+	hmd->wear.unworn_below = below;
+	HMD_INFO(hmd, "Wear sensor: this headset's own limits (learned before): worn above %d, not worn below %d "
+	         "(it reads %d worn, %d lying)", above, below, worn, rest);
+}
+
+/*!
  * The distance between the eyes, at every report: the slider's reading, or the distance set by hand
  * (u_notice_set_manual_ipd), told to the notice bus (the Rift tab) and, when it changes, posted as a notice (at most
  * every 50 ms while the slider moves, the value it stops at always).
@@ -442,12 +524,28 @@ rift_ipd_update(struct rift_hmd *hmd, uint16_t raw, timepoint_ns now_ns)
 		raw = rift_ipd_test_raw(hmd, now_ns);
 	}
 	const float slider = rift_ipd_slider_mm(raw);
-	/*
-	 * At rest the reading jitters by a few steps (0.02 mm): a change counts from 0.1 mm and is followed at once while
-	 * the slider moves; where it stops, its exact reading is taken once that has held still (within the jitter) for
-	 * half a second.
-	 */
-	if (hmd->ipd_slider_mm == 0.0f) {
+	if (debug_get_bool_option_rift_ipd_filter()) {
+		/*
+		 * Each slider jitters at rest by its own amount (worn or dirty ones by tenths of a millimetre) and can spike or
+		 * drift: the filter learns that jitter and starts a move only for a hand's move well beyond it.
+		 */
+		bool moving = false;
+		const float mm = rift_ipd_filter_update(&hmd->ipd_filter, slider, now_ns, &moving);
+		if (mm == 0.0f) {
+			return; // Its first readings, for a first distance that one bad reading cannot set.
+		}
+		if (hmd->ipd_slider_mm == 0.0f) {
+			hmd->ipd_slider_first_mm = mm;
+		}
+		hmd->ipd_slider_mm = mm;
+		hmd->ipd_slider_moved = hmd->ipd_slider_moved || fabsf(mm - hmd->ipd_slider_first_mm) >= 0.5f;
+		if (hmd->ipd_filter.drifted) {
+			hmd->ipd_filter.drifted = false;
+			HMD_INFO(hmd, "IPD slider: its reading drifted, now %.1f mm (no move of the slider; jitter at rest %.2f mm)",
+			         mm, hmd->ipd_filter.noise_mm);
+		}
+	} else if (hmd->ipd_slider_mm == 0.0f) {
+		// RIFT_IPD_FILTER=false: as before, a change of 0.1 mm counts at once.
 		hmd->ipd_slider_mm = slider;
 		hmd->ipd_slider_first_mm = slider;
 		hmd->ipd_still_mm = slider;
@@ -584,6 +682,23 @@ rift_sensor_thread_tick(struct rift_hmd *hmd)
 				         "The wear sensor reads %u (not worn) while the headset moves as on a head: taken as "
 				         "worn while it moves (the sensor's window may be covered or dirty).",
 				         wear);
+			}
+			// The motion teaches this headset's own limits when its sensor reads low on a face (rift_wear_learn.h).
+			if (hmd->wear_learn_on && hmd->wear.by_motion) {
+				const bool lying = (hmd->head_motion.history & 0x3FFu) == 0 && !moving;
+				rift_wear_learn_feed(&hmd->wear_learn, wear, moving, lying, recv_time_ns, hmd->wear.worn_above);
+				if (hmd->wear_learn.learned_now) {
+					hmd->wear_learn.learned_now = false;
+					hmd->wear.worn_above = hmd->wear_learn.worn_above;
+					hmd->wear.unworn_below = hmd->wear_learn.unworn_below;
+					HMD_WARN(hmd,
+					         "Wear sensor: it reads %d on your face and %d lying, below the usual limits: this "
+					         "headset's own limits set (worn above %d, not worn below %d) and saved; from the next "
+					         "start it counts as worn at once.",
+					         hmd->wear_learn.worn_level, hmd->wear_learn.rest_level,
+					         hmd->wear_learn.worn_above, hmd->wear_learn.unworn_below);
+					rift_wear_save(hmd);
+				}
 			}
 			hmd->presence = hmd->presence_sensor || moving;
 			if (hmd->presence) {
@@ -2309,6 +2424,12 @@ rift_devices_create(struct os_hid_device *hmd_dev,
 	// Print name.
 	u_truncate_snprintf(hmd->base.str, XRT_DEVICE_NAME_LEN, "%s", variant_name(hmd->variant));
 	u_truncate_snprintf(hmd->base.serial, XRT_DEVICE_NAME_LEN, "%s", serial_number);
+	// The wear sensor's own limits for this headset, learned before, when the default limits are in use.
+	if (variant == RIFT_VARIANT_CV1 && hmd->wear.use_sensor && hmd->wear.worn_above == 30 &&
+	    hmd->wear.unworn_below == 15 && debug_get_bool_option_rift_wear_learn()) {
+		hmd->wear_learn_on = true;
+		rift_wear_load(hmd);
+	}
 
 	m_relation_history_create(&hmd->relation_hist);
 	m_relation_history_create(&hmd->raw_constellation_relation_hist);

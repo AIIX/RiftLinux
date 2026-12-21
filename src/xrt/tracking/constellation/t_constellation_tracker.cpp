@@ -29,9 +29,6 @@
 #include "t_constellation_tracker_internal.hpp"
 #include "t_constellation_tracker_dataset.hpp"
 
-#ifdef XRT_FEATURE_RERUN
-#include "constellation_tracker_rerun.hpp"
-#endif
 
 #include <atomic>
 #include <algorithm>
@@ -110,6 +107,12 @@ align_dump_file()
 }
 DEBUG_GET_ONCE_FLOAT_OPTION(constellation_tracker_rig_watch_deg, "CONSTELLATION_TRACKER_RIG_WATCH_DEG", 1.0f)
 /*!
+ * Observer only: every comparison the moved-camera watch makes, one CSV line each, written to this file (off when not
+ * set): time, device, the two cameras, the disagreement (degrees), the device's distance and how far off each camera's
+ * axis it is, and how fast the device turned and moved since its last view. Changes nothing.
+ */
+DEBUG_GET_ONCE_OPTION(constellation_tracker_rig_watch_dump, "CONSTELLATION_TRACKER_RIG_WATCH_DUMP", nullptr)
+/*!
  * A device's adjustable LED part (the Rift CV1's rear headband, when its driver hands it over): measured where it
  * sits from frames in which the rest of the device is tracked, then tracked with the device (loose_part.hpp). 0 leaves
  * its LEDs unused. _SAVED 0 ignores where it was measured before on the same device.
@@ -174,6 +177,20 @@ DEBUG_GET_ONCE_BOOL_OPTION(constellation_tracker_imu_calibration_held, "CONSTELL
  * CONSTELLATION_TRACKER_RIG_WATCH_VOTE false: the pair alone decides, as with two cameras.
  */
 #define CT_RIG_WATCH_VOTE_NS (60LL * U_TIME_1S_IN_NS)
+/*
+ * A camera's placement is settling until this many of the watch's windows against it have passed since it was last
+ * placed (by the room's solve, quick placement or the watch). A disagreement found while it settles is that placement
+ * being imprecise, not the sensor moving: a first start's room solve placed a sensor 46 mm and 2.88 degrees off, and the
+ * watch then told the user that untouched sensor had moved. It is placed again the same way, quietly: no "moved", no
+ * notice. 0: every disagreement is a move, as before.
+ *
+ * A placement measured in this session (quick placement, its refinement, the room's solve, the watch) settles for the
+ * whole session, however many windows agreed: a first start's sensors are placed from a headset seen in one spot and
+ * levelled by its raw IMU, and a third of a degree to a degree of that shows only once a controller moves elsewhere. A
+ * replay of a three-sensor room from nothing saved reported two untouched sensors as moved 62 and 126 s in, each after
+ * its ten windows had agreed. Only a given or restored placement (one that held from an earlier session) is "moved".
+ */
+DEBUG_GET_ONCE_NUM_OPTION(constellation_tracker_rig_watch_settle, "CONSTELLATION_TRACKER_RIG_WATCH_SETTLE", 10)
 DEBUG_GET_ONCE_BOOL_OPTION(constellation_tracker_rig_watch_vote, "CONSTELLATION_TRACKER_RIG_WATCH_VOTE", true)
 /*!
  * With three or more cameras and no third one that has seen the device recently together with both of a disagreeing
@@ -250,6 +267,39 @@ DEBUG_GET_ONCE_FLOAT_OPTION(constellation_tracker_rig_watch_mm, "CONSTELLATION_T
 #define CT_RIG_WATCH_PROBE_FOUND_NS (100 * U_TIME_1MS_IN_NS)
 //! Nobody tracked the device for this long (or never): every camera probes for it, see probeForRigWatch.
 #define CT_RIG_WATCH_PROBE_ROOM_BLIND_NS (1000 * U_TIME_1MS_IN_NS)
+/*
+ * A probe's find also tracks: a camera that lost the headset while another camera kept it did not look for it again
+ * (the slow search waits while any camera solved it), and the probe that did find it fed the watch only. A night
+ * recording: camera 0 had the still headset in view, 11-16 LEDs, and no solve for 30 s. A find that agrees with where
+ * the fusion has the device goes through the usual solve checks and labels its blobs, so the camera tracks again.
+ * Off: the probe feeds the watch only, as before.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(constellation_tracker_probe_rejoin, "CONSTELLATION_TRACKER_PROBE_REJOIN", true)
+#define CT_PROBE_REJOIN_MAX_RMS_PX 0.25f
+#define CT_PROBE_REJOIN_MAX_M 0.05f
+#define CT_PROBE_REJOIN_MAX_DEG 5.0f
+//! An unplaced camera's own last view of a device is where it looks first for this long (QUICK_STILL).
+#define CT_OWN_LAST_NS (200 * U_TIME_1MS_IN_NS)
+/*
+ * A first start with the headset lying still in view of the sensors (on a desk): no head turn comes and no seat
+ * correction is learned yet, so the sensors waited for the room's solve, which needs the headset seen in several
+ * orientations: recorded sessions with the headset on the desk were placed after 118 s or not at all in 147 s, where a
+ * still headset seen by both sensors already fixes where they stand to each other. On: the first sensor is placed level
+ * by the headset's own IMU down (its seat refined later), and another sensor from the still headset's shared frames
+ * when they agree tightly (CT_QUICK_STILL_MAD_*), with this many LEDs or more in both views, and it comes out upright
+ * (CT_QUICK_STILL_UPRIGHT_DEG: a flipped solve puts a sensor upside down). Off: as before.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(constellation_tracker_quick_still, "CONSTELLATION_TRACKER_QUICK_STILL", true)
+#define CT_QUICK_STILL_MIN_LEDS 10
+/*
+ * A still headset at 3.7 m: one camera's depth of it wanders, so its shared frames scatter by 23-39 mm and 0.6-1.6
+ * degrees (night, day) while their median over 300 frames is good to a few mm; the watch refines it later. A wrong
+ * (flipped) solve shows as a wide rotation spread or a sensor put upside down.
+ */
+DEBUG_GET_ONCE_NUM_OPTION(constellation_tracker_quick_still_mad_mm, "CONSTELLATION_TRACKER_QUICK_STILL_MAD_MM", 60)
+DEBUG_GET_ONCE_FLOAT_OPTION(constellation_tracker_quick_still_mad_deg, "CONSTELLATION_TRACKER_QUICK_STILL_MAD_DEG", 2.0f)
+#define CT_QUICK_STILL_PAIRS 300
+
 
 //! Whether to restore camera placements saved by an earlier rig calibration, false forces a new calibration.
 DEBUG_GET_ONCE_BOOL_OPTION(constellation_tracker_load_rig, "CONSTELLATION_TRACKER_LOAD_RIG", true)
@@ -433,10 +483,6 @@ DEBUG_GET_ONCE_FLOAT_OPTION(constellation_tracker_held_prior_pos_tolerance_m,
 #define CT_RIG_VERSION 1
 
 // Unconditionally present to allow warning that the feature is not enabled.
-DEBUG_GET_ONCE_BOOL_OPTION(constellation_tracker_enable_rerun, "CONSTELLATION_TRACKER_RERUN_ENABLE", false)
-#ifdef XRT_FEATURE_RERUN
-DEBUG_GET_ONCE_BOOL_OPTION(constellation_tracker_rerun_spawn, "CONSTELLATION_TRACKER_RERUN_SPAWN", true)
-#endif
 
 /*
  *
@@ -523,26 +569,55 @@ run_quick_place_func(void *ptr)
 	std::vector<ConstellationTracker::Placement> placements;
 	double seconds = 0.0;
 	double frames_s = 0.0;
+	bool done = true;
+	std::vector<std::pair<ConstellationTracker::CameraKey, ConstellationTracker::CameraKey>> refine;
 	{
 		std::unique_lock<os::Mutex> lock(tracker->quick.lock);
-		for (const auto &[key, pose] : tracker->quick.placed) {
-			placements.push_back({key.first, key.second, pose});
+		auto &q = tracker->quick;
+		for (const auto &[key, pose] : q.placed) {
+			if (q.applied.count(key) == 0) {
+				placements.push_back({key.first, key.second, pose});
+				q.applied.insert(key);
+				// Placed against another (QUICK_STILL): refined against the first one by the watch, quietly.
+				if (!q.first_applied.has_value()) {
+					q.first_applied = key;
+				} else if (debug_get_bool_option_constellation_tracker_quick_still()) {
+					refine.push_back({key, q.first_applied.value()});
+				}
+			}
 		}
-		seconds = (double)(os_monotonic_get_ns() - tracker->quick.started_ns) / 1e9;
-		frames_s = (double)(tracker->quick.last_frame_ns - tracker->quick.first_frame_ns) / 1e9;
-		tracker->quick.active = false;
-		tracker->quick.ready = false;
+		seconds = (double)(os_monotonic_get_ns() - q.started_ns) / 1e9;
+		frames_s = (double)(q.last_frame_ns - q.first_frame_ns) / 1e9;
+		bool all = true;
+		for (const auto &key : q.unplaced) {
+			all = all && q.applied.count(key) != 0;
+		}
+		// Some still to place (QUICK_STILL): quick placement goes on for them, the room's solve keeps collecting.
+		done = all;
+		q.active = !all;
+		q.ready = false;
 	}
 	CT_WARN(tracker,
 	        "Sensors placed quickly: %zu camera(s) in %.1f s (%.1f s of the sensors' frames), from the headset seen "
-	        "in the same frames.",
-	        placements.size(), seconds, frames_s);
-	{
+	        "in the same frames%s.",
+	        placements.size(), seconds, frames_s, done ? "" : "; the others join as they are placed");
+	if (done) {
 		// The room's solve is not needed any more: its collection ends.
 		std::unique_lock<os::Mutex> lock(tracker->rig_calibration_lock);
 		tracker->rig_calibration->endCollectingData();
 	}
-	tracker->applyPlacements(placements, 0.0, "quick placement");
+	if (!refine.empty()) {
+		std::unique_lock<os::Mutex> lock(tracker->rig_watch.lock);
+		for (const auto &r : refine) {
+			tracker->rig_watch.refine_queue.push_back(r);
+		}
+	}
+	if (!placements.empty()) {
+		tracker->applyPlacements(placements, 0.0, "quick placement");
+	} else {
+		std::unique_lock<os::Mutex> lock(tracker->rig_calibration_lock);
+		tracker->running_calibration = false;
+	}
 	return nullptr;
 }
 
@@ -609,6 +684,9 @@ ConstellationTracker::applyPlacements(const std::vector<Placement> &placements,
 		std::unique_lock<os::Mutex> cam_lock(camera->processing_lock);
 		camera->locked_data.has_concrete_pose = true;
 		camera->locked_data.Txr_origin_cam = Txr_origin_cam;
+		// A new placement from a solve of this session: the watch lets it settle (CONSTELLATION_TRACKER_RIG_WATCH_SETTLE).
+		camera->placement_held.store(false);
+		camera->placement_generation.fetch_add(1);
 
 		// Later rounds, for cameras this one left unplaced, hold this camera where it is.
 		calib->setCameraPose(placement.mosaic_idx, placement.camera_idx, Tcv_world_cam);
@@ -861,12 +939,9 @@ Camera::Camera(ConstellationTracker *tracker,
 	this->tracker = tracker;
 	this->mosaic = mosaic;
 	this->calibration = camera_params.calibration;
-	this->model = {
-	    .width = calibration.image_size_pixels.w,
-	    .height = calibration.image_size_pixels.h,
-	    .calib_true = {},
-	    .calib_pinhole = {},
-	};
+	this->model = {};
+	this->model.width = calibration.image_size_pixels.w;
+	this->model.height = calibration.image_size_pixels.h;
 	t_camera_model_params_from_t_camera_calibration(&this->calibration, &this->model.calib_true);
 	this->model.calib_pinhole = this->model.calib_true;
 	this->model.calib_pinhole.model = T_DISTORTION_PINHOLE;
@@ -877,6 +952,7 @@ Camera::Camera(ConstellationTracker *tracker,
 	    .Txr_origin_cam = camera_params.pose_in_origin,
 	    .has_concrete_pose = camera_params.has_concrete_pose,
 	};
+	this->placement_held.store(camera_params.has_concrete_pose);
 
 	this->slow_processing_thread_data.cs = correspondence_search_new(log_level_ptr, &this->model);
 	this->slow_processing_thread_data.cs_blind = correspondence_search_new(log_level_ptr, &this->model);
@@ -2257,6 +2333,7 @@ DEBUG_GET_ONCE_NUM_OPTION(constellation_tracker_few_leds_bridge_ms, "CONSTELLATI
  * Against Oculus, day and night, 100 ms took that off; below it the pose got worse.
  */
 DEBUG_GET_ONCE_NUM_OPTION(constellation_tracker_slow_skip_ms, "CONSTELLATION_TRACKER_SLOW_SKIP_MS", 100)
+
 //! The slow search's wait for a device whose IMU is being calibrated (see its use).
 static constexpr int64_t kSlowSkipCalibratingMs = 150;
 DEBUG_GET_ONCE_NUM_OPTION(constellation_tracker_few_leds_min, "CONSTELLATION_TRACKER_FEW_LEDS_MIN", 3)
@@ -2264,6 +2341,9 @@ DEBUG_GET_ONCE_NUM_OPTION(constellation_tracker_few_leds_min, "CONSTELLATION_TRA
 //! 0.20: at 0.10 a hand moving fast had right poses turned away (Oculus captures: night left jumps 5 -> 2, day right 1 -> 0).
 DEBUG_GET_ONCE_FLOAT_OPTION(constellation_tracker_few_leds_strong_m, "CONSTELLATION_TRACKER_FEW_LEDS_STRONG_M", 0.20f)
 static constexpr int64_t kFewLedsStrongNs = 100 * U_TIME_1MS_IN_NS;
+//! See where it is read; 0 turns the check off.
+DEBUG_GET_ONCE_FLOAT_OPTION(constellation_tracker_slow_few_depth_m, "CONSTELLATION_TRACKER_SLOW_FEW_DEPTH_M", 0.04f)
+static constexpr int64_t kSlowFewFreshNs = 250 * U_TIME_1MS_IN_NS;
 //! A pose from three LEDs fits its blobs at least this well (rms, pixels), see where it is checked. 0: as any other.
 DEBUG_GET_ONCE_FLOAT_OPTION(constellation_tracker_few_leds_3_max_rms_px, "CONSTELLATION_TRACKER_FEW_LEDS_3_MAX_RMS_PX", 0.0f)
 /*
@@ -2823,11 +2903,6 @@ Camera::handleProcessingComplete(CameraSample &sample)
 {
 	auto tracker = this->tracker;
 
-#ifdef XRT_FEATURE_RERUN
-	if (tracker->rerun_stream) {
-		tracker->rerun_stream->logSample(*tracker, sample);
-	}
-#endif
 
 	// Both callers hold `tracker->device_lock`, which is what lets this resolve the sample's devices.
 	tracker->rig_calibration->pushCameraSample(tracker, sample);
@@ -2854,6 +2929,11 @@ Camera::handleProcessingComplete(CameraSample &sample)
 			}
 
 			found_pose->handled = true;
+		} else if (!sample_device.needs_slow_processing) {
+			// This camera is done with the exposure and has no pose of the device: the fusion need not wait
+			// for it.
+			device->sensor_fusion->pushCameraAbsent(sample.mosaic_index, sample.camera_index,
+			                                        sample.timestamp_ns);
 		}
 	}
 }
@@ -3245,6 +3325,29 @@ Camera::processSampleFast(CameraSample &sample)
 			wipe_blob_associations = true;
 		}
 
+		/*
+		 * Not placed yet (QUICK_STILL): this camera's own last view of the device, when recent, is where to look: an
+		 * unplaced camera has no prediction, the device's last pose may be another camera's view, and its searches
+		 * from nothing came 7-68 times in 10 s where a placed camera solved 520, so quick placement waited 100 s
+		 * for its shared frames.
+		 */
+		if (!Tcv_cam_world.has_value() && debug_get_bool_option_constellation_tracker_quick_still()) {
+			std::optional<xrt_pose> own;
+			{
+				std::lock_guard<os::Mutex> own_lock(this->own_last_lock);
+				const auto &last = this->own_last[device->id % XRT_CONSTELLATION_MAX_DEVICES];
+				if (last.first != 0 && sample.timestamp_ns - last.first < CT_OWN_LAST_NS) {
+					own = last.second;
+				}
+			}
+			if (own.has_value() && this->tryDevicePose(device, sample, device_state, Tcv_cam_device_predicted,
+			                                           own.value(), SolveSource::FastLastKnown)) {
+				CT_DEBUG(tracker, "Fast processing for device %d succeeded from this camera's own last view",
+				         device->id);
+				continue;
+			}
+		}
+
 		// Try to get a last known pose
 		std::optional<xrt_pose> Tcv_cam_device_last_known = std::nullopt;
 		{
@@ -3530,6 +3633,31 @@ Camera::probeForRigWatch(CameraSample &sample, Device *device)
 		this->rig_watch_probe_found_ns = sample.timestamp_ns;
 	}
 	this->feedRigWatch(device, sample, Tcv_cam_rigid, matched, rms_px);
+
+	// Rejoin (CONSTELLATION_TRACKER_PROBE_REJOIN): a solid find where the fusion has the device becomes a solve.
+	if (!debug_get_bool_option_constellation_tracker_probe_rejoin() || left_out ||
+	    matched < CT_RIG_WATCH_MIN_LEDS || rms_px > CT_PROBE_REJOIN_MAX_RMS_PX) {
+		return;
+	}
+	DeviceState *state = sample.getDeviceState(device->id).value_or(nullptr);
+	if (state == nullptr || state->found_pose.has_value() || !state->Txr_world_device_prior.has_value()) {
+		return;
+	}
+	xrt_pose Txr_cam_found;
+	math_pose_convert_from_opencv(&Tcv_cam_device, &Txr_cam_found);
+	xrt_pose Txr_world_found;
+	math_pose_transform(&sample.Txr_world_cam.value(), &Txr_cam_found, &Txr_world_found);
+	const xrt_pose &prior = state->Txr_world_device_prior.value();
+	xrt_quat turned;
+	math_quat_unrotate(&prior.orientation, &Txr_world_found.orientation, &turned);
+	const float off_deg = RAD_TO_DEG(2.0f * acosf(CLAMP(fabsf(turned.w), 0.0f, 1.0f)));
+	if (m_vec3_len(Txr_world_found.position - prior.position) > CT_PROBE_REJOIN_MAX_M ||
+	    off_deg > CT_PROBE_REJOIN_MAX_DEG) {
+		return;
+	}
+	CT_DEBUG(tracker, "Camera %zu: the probe's find of device %d agrees with its fusion, offered as a solve",
+	         this->index, device->id);
+	this->pushPose(sample, *state, device, score, Tcv_cam_device, std::nullopt, SolveSource::SlowShallowSearch);
 }
 
 bool
@@ -3696,6 +3824,42 @@ Camera::pushPose(CameraSample &camera_sample,
 			three_leds_loose = m_vec3_len(m_vec3_sub(Txr_world_device.position, strong_position)) > strong_m;
 		}
 	}
+	/*
+	 * A slow-search pose from a few LEDs pins its distance from the camera worst. In first starts replayed from a
+	 * recorded session, 23 of the 36 such poses (5 LEDs, 3.5-4 m away) taken while the device had a fresh prediction
+	 * were 89-190 mm off the Oculus runtime's pose, and every one of them was more than 4 cm nearer or further than the
+	 * prediction; none of the 13 right ones was. Taken, the fusion jumped to them: a right controller 7 cm off with a
+	 * step, a left one carried 30 cm away at 5 m/s before it was seen again. Such a pose is not tracked with; what
+	 * learns from solves (the IMU alignment, the moved-camera watch) still sees it, as before: a controller whose IMU
+	 * is off predicts its own poses wrongly, and turning its solves away kept the alignment from learning that.
+	 */
+	bool depth_loose = false;
+	const float slow_few_depth_m = debug_get_float_option_constellation_tracker_slow_few_depth_m();
+	if (!three_leds_loose && slow_search && slow_few_depth_m > 0.0f && score.matched_blobs <= 5 &&
+	    device_state.Tcv_cam_device_predicted.has_value()) {
+		const xrt_vec3 *pos_tolerance = nullptr;
+		const xrt_vec3 *rot_tolerance = nullptr;
+		timepoint_ns since_ns = INT64_MAX;
+		{
+			std::unique_lock<os::Mutex> lock(device->data_lock);
+			const auto &last = device->locked_data.last_known_pose;
+			if (last.has_value()) {
+				since_ns = camera_sample.timestamp_ns - last->timestamp_ns;
+			}
+		}
+		/*
+		 * Only while the prediction is fresh: the wrong ones came 115-230 ms after the last solve, and a controller
+		 * whose IMU is off is carried centimetres away by it over a second unseen, where its right poses then
+		 * disagree with the prediction (with 1.5 m/s2 of accelerometer bias put on, the IMU alignment learned it
+		 * worse when such poses were turned away, 1017-1843 ms after the last solve).
+		 */
+		if (since_ns <= kSlowFewFreshNs &&
+		    this->bindingPrior(device, camera_sample, device_state, pos_tolerance, rot_tolerance)) {
+			const float depth_off =
+			    fabsf(Tcv_cam_device.position.z - device_state.Tcv_cam_device_predicted->pose.position.z);
+			depth_loose = depth_off > slow_few_depth_m;
+		}
+	}
 	const bool fits = !three_leds_loose &&
 	    (slow_search ? ((max_rms_px <= 0.0f || rms_px <= max_rms_px) &&
 	                   score.matched_blobs >= debug_get_num_option_constellation_tracker_slow_min_leds())
@@ -3744,7 +3908,7 @@ Camera::pushPose(CameraSample &camera_sample,
 
 	// The refinement may have slipped to other LEDs, check the pose as it now is.
 	uint32_t rejected = 0;
-	if (!fits) {
+	if (!fits || depth_loose) {
 		rejected = CT_SOLVE_REJECTED_FIT;
 	} else if (left_out) {
 		rejected = CT_SOLVE_REJECTED_RIG;
@@ -3797,6 +3961,11 @@ Camera::pushPose(CameraSample &camera_sample,
 
 	// For the moved-camera watch's probe: this camera still finds this device.
 	this->rig_watch_seen_ns[device->id % XRT_CONSTELLATION_MAX_DEVICES].store(camera_sample.timestamp_ns);
+	// This camera's own last view of the device, for when it is not placed yet (QUICK_STILL, processSampleFast).
+	{
+		std::lock_guard<os::Mutex> own_lock(this->own_last_lock);
+		this->own_last[device->id % XRT_CONSTELLATION_MAX_DEVICES] = {camera_sample.timestamp_ns, Tcv_cam_device};
+	}
 
 	/*
 	 * For a loose part: where the device is, from its rigid LEDs. Never from a solve that used the part's: one bent
@@ -4819,6 +4988,8 @@ static constexpr timepoint_ns kProvWindowNs = static_cast<timepoint_ns>(30) * U_
 static constexpr timepoint_ns kProvEveryNs = 500 * U_TIME_1MS_IN_NS;
 static constexpr uint32_t kProvMinPairs = 12;
 DEBUG_GET_ONCE_FLOAT_OPTION(constellation_tracker_imu_align_prov_deg, "CONSTELLATION_TRACKER_IMU_ALIGN_PROV_DEG", 3.0f)
+//! Require >=2 orientations before feeding provisional IMU alignment to fusion, and rotate gyro with accel.
+DEBUG_GET_ONCE_BOOL_OPTION(constellation_tracker_imu_align_prov_fix, "CONSTELLATION_TRACKER_IMU_ALIGN_PROV_FIX", true)
 #define kProvFaultRad DEG_TO_RAD(debug_get_float_option_constellation_tracker_imu_align_prov_deg())
 /*!
  * The fusion takes an alignment only from these (the levels issue #5's faults were caught at, 6 from three or more
@@ -5425,11 +5596,15 @@ Device::imuAlignSample(const xrt_imu_sample &sample)
 		if (!al.provisional.load()) {
 			return sample;
 		}
-		// Provisional: the accelerometer's down only, the gyro as it is.
 		xrt_vec3 a = accel;
 		math_quat_rotate_vec3(&al.prov_rot, &a, &a);
 		xrt_imu_sample out = sample;
 		out.accel_m_s2 = {a.x, a.y, a.z};
+		if (debug_get_bool_option_constellation_tracker_imu_align_prov_fix() && !al.gate_only.load()) {
+			xrt_vec3 w = gyro;
+			math_quat_rotate_vec3(&al.prov_rot, &w, &w);
+			out.gyro_rad_secs = {w.x, w.y, w.z};
+		}
 		return out;
 	}
 	xrt_vec3 a = accel - al.bias;
@@ -5568,23 +5743,30 @@ Camera::collectImuAlign(Device *device, const CameraSample &sample, const xrt_po
 				if (prov_before >= kProvFaultRad && fits) {
 					al.prov_rot = prov;
 					al.prov_since_ns = sample.timestamp_ns;
+					const bool prov_fix = debug_get_bool_option_constellation_tracker_imu_align_prov_fix();
+					const bool gate_only = prov_before < kProvFusionRad || (prov_fix && prov_bins < 2);
 					if (!al.applied.load()) {
-						al.gate_only.store(prov_before < kProvFusionRad);
+						al.gate_only.store(gate_only);
 					}
 					al.provisional.store(true);
 					CT_WARN(this->tracker,
 					        "Device %d: IMU alignment provisional: its down turned %.1f degrees (%u resting readings, %u "
-					        "orientations, solves %.1f degrees off its IMU's down, %.1f with it): the gravity check "
-					        "centred on it until the full alignment is known.",
+					        "orientations, solves %.1f degrees off its IMU's down, %.1f with it): %s until the full "
+					        "alignment is known.",
 					        device->id, RAD_TO_DEG(align_rot_angle(prov)), prov_pairs, prov_bins,
-					        RAD_TO_DEG(prov_before), RAD_TO_DEG(prov_after));
+					        RAD_TO_DEG(prov_before), RAD_TO_DEG(prov_after),
+					        gate_only ? "the gravity check centred on it" : "used for its IMU");
 				}
 			} else if (prov_before < kAlignUnusedRad) {
 				al.provisional.store(false);
+				al.gate_only.store(true);
 				CT_WARN(this->tracker,
 				        "Device %d: provisional IMU alignment no longer needed (%.1f degrees off): not used.",
 				        device->id, RAD_TO_DEG(prov_before));
 			} else if (fits) {
+				if (debug_get_bool_option_constellation_tracker_imu_align_prov_fix() && !al.applied.load()) {
+					al.gate_only.store(prov_before < kProvFusionRad || prov_bins < 2);
+				}
 				xrt_quat inverse = al.prov_rot;
 				math_quat_invert(&inverse, &inverse);
 				xrt_quat change;
@@ -6035,21 +6217,6 @@ ConstellationTracker::ConstellationTracker(t_constellation_tracker_params *param
 		        data_recorder_output.c_str());
 	}
 
-	if (debug_get_bool_option_constellation_tracker_enable_rerun()) {
-#ifdef XRT_FEATURE_RERUN
-		this->rerun_stream = std::make_unique<RerunContext>();
-		CT_INFO(this, "Constellation tracker Rerun stream enabled, outputting to constellation_tracker.rerun");
-
-		if (debug_get_bool_option_constellation_tracker_rerun_spawn()) {
-			this->rerun_stream->spawnViewer();
-		} else {
-			this->rerun_stream->stream->connect_grpc().exit_on_failure();
-		}
-#else
-		CT_ERROR(this, "Rerun stream requested but XRT_FEATURE_RERUN is not enabled");
-#endif
-	}
-
 	for (auto &mosaic : this->mosaics) {
 		for (auto &camera : mosaic->cameras) {
 			CT_INFO(this, "Camera %zu/%zu: serial '%s'.", mosaic->index, camera->index,
@@ -6230,6 +6397,8 @@ ConstellationTracker::loadStoredRig()
 
 				camera->locked_data.Txr_origin_cam = pose;
 				camera->locked_data.has_concrete_pose = true;
+				camera->placement_held.store(true);
+				camera->placement_generation.fetch_add(1);
 				restored++;
 				CT_INFO(this, "Restored camera %zu/%zu (%s) at [%f, %f, %f].", mosaic->index,
 				        camera->index, serial, pose.position.x, pose.position.y, pose.position.z);
@@ -6867,6 +7036,7 @@ ConstellationTracker::checkRigConsistency(t_constellation_device_id_t device_id,
 				}
 				camera->locked_data.has_concrete_pose = false;
 			}
+			camera->placement_held.store(false);
 			this->rig_calibration->clearCameraPose(mosaic->index, camera->index);
 		}
 	}
@@ -6997,6 +7167,8 @@ ConstellationTracker::watchRig(t_constellation_device_id_t device_id,
 		float by;
 		bool on_direction;
 		const char *why;
+		//! Its placement was still settling (CONSTELLATION_TRACKER_RIG_WATCH_SETTLE): corrected, not moved.
+		bool settling;
 	};
 	std::optional<Found> found;
 	struct Placement
@@ -7008,6 +7180,8 @@ ConstellationTracker::watchRig(t_constellation_device_id_t device_id,
 		float mad_deg;
 		size_t pairs;
 		bool refined;
+		//! A settling placement corrected (CONSTELLATION_TRACKER_RIG_WATCH_SETTLE): no notice.
+		bool quiet;
 	};
 	std::optional<Placement> placement;
 	std::optional<CameraKey> spread_too_wide;
@@ -7031,6 +7205,33 @@ ConstellationTracker::watchRig(t_constellation_device_id_t device_id,
 		};
 		keep_recent(w.tilt[{device_id, mosaic_idx, camera_idx}], tilt_deg);
 		keep_recent(w.fusion[{device_id, mosaic_idx, camera_idx}], fusion_deg);
+
+		// A quick placement waiting to be refined (QUICK_STILL), when the watch is free.
+		if (!w.quarantined.has_value() && !w.refining.has_value() && !w.refine_queue.empty()) {
+			const auto next = w.refine_queue.front();
+			w.refine_queue.pop_front();
+			w.refining = next.first;
+			w.anchor = next.second;
+			w.quiet = next.first;
+			w.candidates.clear();
+			CT_INFO(this, "Camera %zu/%zu: refining its quick placement against camera %zu/%zu.", next.first.first,
+			        next.first.second, next.second.first, next.second.second);
+		}
+
+		// This camera placed since the watch last looked: its placement settles anew, unless it held before (given,
+		// restored) or a refinement placed it.
+		if (mosaic_idx < this->mosaics.size() && camera_idx < this->mosaics[mosaic_idx]->cameras.size()) {
+			const Camera &camera = *this->mosaics[mosaic_idx]->cameras[camera_idx];
+			const uint32_t generation = camera.placement_generation.load();
+			auto seen = w.generation.find(self);
+			if (seen == w.generation.end() || seen->second != generation) {
+				w.generation[self] = generation;
+				const uint32_t settled = static_cast<uint32_t>(
+				    std::max<int64_t>(debug_get_num_option_constellation_tracker_rig_watch_settle(), 0));
+				const bool refined = w.refined.erase(self) > 0;
+				w.held_windows[self] = refined || camera.placement_held.load() ? settled : 0;
+			}
+		}
 
 		// A new view (CT_RIG_WATCH_NEW_VIEW_M): the frame last compared, or the fused pose away from it.
 		bool new_view = false;
@@ -7096,7 +7297,12 @@ ConstellationTracker::watchRig(t_constellation_device_id_t device_id,
 							                      mad_m,
 							                      mad_deg,
 							                      w.candidates.size(),
-							                      !first};
+							                      !first,
+							                      w.quiet.has_value() && w.quiet.value() == placed_key};
+							if (!first) {
+								w.quiet.reset();
+								w.refined.insert(placed_key);
+							}
 							w.quarantined.reset();
 							w.refining = first ? placing : std::nullopt;
 							w.window.clear();
@@ -7125,6 +7331,16 @@ ConstellationTracker::watchRig(t_constellation_device_id_t device_id,
 			if (!new_view) {
 				continue;
 			}
+			// For the dump: how fast the device turned and moved since its last view.
+			float speed_deg_s = -1.0f;
+			float speed_m_s = -1.0f;
+			if (const auto prev = w.view.find(device_id);
+			    prev != w.view.end() && timestamp_ns > prev->second.first) {
+				const float dt = (float)(timestamp_ns - prev->second.first) * 1e-9f;
+				speed_deg_s = rig_watch_turned_deg(prev->second.second, Txr_world_device_fused.value()) / dt;
+				speed_m_s =
+				    m_vec3_len(Txr_world_device_fused.value().position - prev->second.second.position) / dt;
+			}
 			w.view[device_id] = {timestamp_ns, Txr_world_device_fused.value()};
 
 			/*
@@ -7137,6 +7353,30 @@ ConstellationTracker::watchRig(t_constellation_device_id_t device_id,
 			math_pose_transform(&other.Txr_world_cam, &other.Txr_cam_device, &Txr_world_device_other);
 			const float deg = std::max(rig_watch_direction_deg(solve, Txr_world_device_other.position),
 			                           rig_watch_direction_deg(other, Txr_world_device_self.position));
+			if (const char *dump_path = debug_get_option_constellation_tracker_rig_watch_dump()) {
+				static FILE *dump = nullptr;
+				if (dump == nullptr) {
+					dump = fopen(dump_path, "w");
+					if (dump != nullptr) {
+						fprintf(dump, "t_s,device,cam_a,cam_b,deg,dist_m,off_axis_a_deg,off_axis_b_deg,"
+						              "speed_deg_s,speed_m_s\n");
+					}
+				}
+				if (dump != nullptr) {
+					// Off the camera's axis (OpenXR: a camera looks along -Z).
+					auto off_axis = [](const xrt_pose &Txr_cam_device) {
+						const xrt_vec3 p = Txr_cam_device.position;
+						const float len = m_vec3_len(p);
+						return len > 0.0f ? (float)RAD_TO_DEG(acosf(CLAMP(-p.z / len, -1.0f, 1.0f))) : -1.0f;
+					};
+					fprintf(dump, "%.4f,%u,%zu.%zu,%zu.%zu,%.4f,%.3f,%.2f,%.2f,%.1f,%.3f\n",
+					        (double)timestamp_ns * 1e-9, (unsigned)device_id, self.first, self.second,
+					        other_key.first, other_key.second, deg, m_vec3_len(solve.Txr_cam_device.position),
+					        off_axis(solve.Txr_cam_device), off_axis(other.Txr_cam_device), speed_deg_s,
+					        speed_m_s);
+					fflush(dump);
+				}
+			}
 
 			const auto pair = self < other_key ? std::make_pair(self, other_key) : std::make_pair(other_key, self);
 			bool seen = false;
@@ -7158,6 +7398,8 @@ ConstellationTracker::watchRig(t_constellation_device_id_t device_id,
 				strikes = median_deg > debug_get_float_option_constellation_tracker_rig_watch_deg() ? strikes + 1 : 0;
 				if (strikes == 0) {
 					w.suspect_since.erase(pair);
+					w.held_windows[pair.first]++;
+					w.held_windows[pair.second]++;
 				}
 				if (strikes >= CT_RIG_WATCH_STRIKES) {
 					strikes = 0;
@@ -7318,14 +7560,30 @@ ConstellationTracker::watchRig(t_constellation_device_id_t device_id,
 			w.anchor = moved == a ? b : a;
 			w.candidates.clear();
 			w.quarantined_from = moved == self ? solve.Txr_world_cam : other.Txr_world_cam;
-			found = Found{moved, w.anchor, by, on_direction, why};
+			const int64_t settle = debug_get_num_option_constellation_tracker_rig_watch_settle();
+			// Measured in this session (not given or restored): still being refined, whatever the window count.
+			bool measured_here = false;
+			if (moved.first < this->mosaics.size() && moved.second < this->mosaics[moved.first]->cameras.size()) {
+				measured_here = !this->mosaics[moved.first]->cameras[moved.second]->placement_held.load();
+			}
+			found = Found{moved, w.anchor, by, on_direction, why,
+			              settle > 0 && (measured_here || w.held_windows[moved] < static_cast<uint32_t>(settle))};
+			// Placed again without telling the user, both placements (see CT_RIG_WATCH_REFINE_PAIRS).
+			w.quiet = found->settling ? std::optional<CameraKey>(moved) : std::nullopt;
 			break;
 		}
 
 		w.last[{device_id, mosaic_idx, camera_idx}] = solve;
 	}
 
-	if (found.has_value()) {
+	if (found.has_value() && found->settling) {
+		CT_WARN(this,
+		        "Camera %zu/%zu: its placement is still settling and is off: it and camera %zu/%zu disagree on %s device "
+		        "%d by %.1f %s (%s). Placing it again against camera %zu/%zu, no move reported.",
+		        found->moved.first, found->moved.second, found->anchor.first, found->anchor.second,
+		        found->on_direction ? "the direction to" : "where they put", device_id, found->by,
+		        found->on_direction ? "degrees" : "mm", found->why, found->anchor.first, found->anchor.second);
+	} else if (found.has_value()) {
 		CT_WARN(this,
 		        "Camera %zu/%zu has moved: it and camera %zu/%zu disagree on %s device %d by %.1f %s (%s; tilt "
 		        "%.1f / %.1f, fusion %.1f / %.1f degrees, lower numbered camera first). Leaving it out while it is "
@@ -7365,6 +7623,8 @@ ConstellationTracker::watchRig(t_constellation_device_id_t device_id,
 		std::unique_lock<os::Mutex> cam_lock(camera->processing_lock);
 		camera->locked_data.Txr_origin_cam = Txr_origin_cam;
 		camera->locked_data.has_concrete_pose = true;
+		camera->placement_held.store(false);
+		camera->placement_generation.fetch_add(1);
 	}
 	{
 		// The rig calibration works in OpenCV coordinates; the conversion is its own inverse.
@@ -7386,8 +7646,10 @@ ConstellationTracker::watchRig(t_constellation_device_id_t device_id,
 
 	// Not from a calibration, so no fitness of its own.
 	this->saveRig(0.0);
-	u_notice_post(U_NOTICE_SENSORS, placement->refined ? "sensor-saved" : "sensor-placed",
-	              rig_watch_camera_number(*this, key));
+	if (!placement->quiet) {
+		u_notice_post(U_NOTICE_SENSORS, placement->refined ? "sensor-saved" : "sensor-placed",
+		              rig_watch_camera_number(*this, key));
+	}
 }
 
 bool
@@ -7447,6 +7709,7 @@ ConstellationTracker::recalibrate(bool automatic)
 					}
 					camera->locked_data.has_concrete_pose = false;
 				}
+				camera->placement_held.store(false);
 				this->rig_calibration->clearCameraPose(mosaic->index, camera->index);
 			}
 		}
@@ -7612,6 +7875,8 @@ DEBUG_GET_ONCE_NUM_OPTION(constellation_tracker_quick_min_leds, "CONSTELLATION_T
 DEBUG_GET_ONCE_NUM_OPTION(constellation_tracker_quick_turn_deg, "CONSTELLATION_TRACKER_QUICK_TURN_DEG", 20)
 //! Solves kept per camera to find another camera's of the same frame.
 #define CT_QUICK_RECENT_NS (300 * U_TIME_1MS_IN_NS)
+#define CT_QUICK_STILL_UPRIGHT_DEG 60.0f
+#define CT_QUICK_STILL_DOWN_SPREAD_DEG 3.0f
 
 void
 ConstellationTracker::startQuickPlace()
@@ -7628,6 +7893,8 @@ ConstellationTracker::startQuickPlace()
 	this->quick.downs.clear();
 	this->quick.candidates.clear();
 	this->quick.placed.clear();
+	this->quick.applied.clear();
+	this->quick.first_applied.reset();
 	this->quick.first_turn.clear();
 	this->quick.turned_deg.clear();
 	this->quick.first_frame_ns = 0;
@@ -7712,14 +7979,20 @@ ConstellationTracker::quickPlace(const Device *device,
 		{
 			std::unique_lock<os::Mutex> learn_lock(this->down_learn.lock);
 			const auto &l = this->down_learn;
+			const bool still_start = debug_get_bool_option_constellation_tracker_quick_still();
 			if (l.count < 500) {
 				if (!q.told_no_correction) {
 					q.told_no_correction = true;
-					CT_WARN(this, "No headset down correction learned yet (%zu solves): the sensors are placed by "
-					              "the room's solve.",
+					CT_WARN(this,
+					        still_start ? "No headset down correction learned yet (%zu solves): the first sensor is "
+					                      "placed by the headset's own IMU down, its seat refined later."
+					                    : "No headset down correction learned yet (%zu solves): the sensors are placed "
+					                      "by the room's solve.",
 					        l.count);
 				}
-				down.reset();
+				if (!still_start) {
+					down.reset();
+				}
 			} else if (down.has_value()) {
 				xrt_quat correction;
 				const xrt_vec3 from = m_vec3_normalize(l.imu_down), to = m_vec3_normalize(l.room_down);
@@ -7749,6 +8022,16 @@ ConstellationTracker::quickPlace(const Device *device,
 					spread_deg = std::max(
 					    spread_deg, (float)RAD_TO_DEG(acosf(CLAMP(m_vec3_dot(d, mean), -1.0f, 1.0f))));
 				}
+				// Uncorrected (QUICK_STILL): only from a headset that held still over them.
+				if (debug_get_bool_option_constellation_tracker_quick_still() &&
+				    spread_deg > CT_QUICK_STILL_DOWN_SPREAD_DEG) {
+					std::unique_lock<os::Mutex> learn_lock(this->down_learn.lock);
+					if (this->down_learn.count < 500) {
+						downs.clear();
+						goto quick_pairs;
+					}
+				}
+				{
 				// The tracker's world is level, down is +Y in OpenCV: turned so the camera's down is it.
 				xrt_pose Tcv_world_cam = XRT_POSE_IDENTITY;
 				const xrt_vec3 world_down = {0.0f, 1.0f, 0.0f};
@@ -7780,10 +8063,12 @@ ConstellationTracker::quickPlace(const Device *device,
 				// The other cameras' turns counted in their own frames so far: the pairs count in the world's.
 				q.first_turn.clear();
 				q.turned_deg.clear();
+				}
 			}
 		}
 	}
 
+quick_pairs:
 	// Pairs of the same frame with a camera placed (or just placed), for the camera that is not.
 	for (const auto &[other, solves] : q.recent) {
 		if (other == self) {
@@ -7831,12 +8116,35 @@ ConstellationTracker::quickPlace(const Device *device,
 			if (candidates.size() > 4 * CT_QUICK_PAIRS) {
 				candidates.erase(candidates.begin());
 			}
-			if (candidates.size() >= CT_QUICK_PAIRS &&
-			    turned >= (float)debug_get_num_option_constellation_tracker_quick_turn_deg()) {
+			const bool turned_enough = turned >= (float)debug_get_num_option_constellation_tracker_quick_turn_deg();
+			// Still headset (QUICK_STILL): no turn, but tighter agreement, more LEDs, and the sensor upright.
+			const bool still_path = !turned_enough && debug_get_bool_option_constellation_tracker_quick_still();
+			if (still_path && (anchor->leds < CT_QUICK_STILL_MIN_LEDS || moving->leds < CT_QUICK_STILL_MIN_LEDS)) {
+				candidates.pop_back();
+				break;
+			}
+			if ((turned_enough && candidates.size() >= CT_QUICK_PAIRS) ||
+			    (still_path && candidates.size() >= CT_QUICK_STILL_PAIRS)) {
 				float mad_m = 0.0f;
 				float mad_deg = 0.0f;
 				const xrt_pose placed = rig_watch_median_pose(candidates, mad_m, mad_deg);
-				if (mad_m <= CT_RIG_WATCH_PLACE_MAD_M && mad_deg <= CT_RIG_WATCH_PLACE_MAD_DEG) {
+				const xrt_vec3 cam_up_in_cam = {0.0f, 1.0f, 0.0f};
+				xrt_vec3 cam_up;
+				math_quat_rotate_vec3(&placed.orientation, &cam_up_in_cam, &cam_up);
+				const float tilt_deg = (float)RAD_TO_DEG(acosf(CLAMP(cam_up.y / std::max(m_vec3_len(cam_up), 1e-6f),
+				                                                    -1.0f, 1.0f)));
+				const bool agree = still_path ? mad_m * 1000.0f <= (float)debug_get_num_option_constellation_tracker_quick_still_mad_mm() &&
+				                                    mad_deg <= debug_get_float_option_constellation_tracker_quick_still_mad_deg() &&
+				                                    tilt_deg <= CT_QUICK_STILL_UPRIGHT_DEG
+				                              : mad_m <= CT_RIG_WATCH_PLACE_MAD_M && mad_deg <= CT_RIG_WATCH_PLACE_MAD_DEG;
+				if (still_path) {
+					CT_WARN(this,
+					        "Sensor %zu/%zu from the still headset: %zu shared frames, spread %.1f mm %.2f degrees, "
+					        "the sensor's up %.0f degrees from the room's: %s.",
+					        moving_key.first, moving_key.second, candidates.size(), mad_m * 1000.0f, mad_deg,
+					        tilt_deg, agree ? "placed" : "not placed, collecting again");
+				}
+				if (agree) {
 					q.placed[moving_key] = placed;
 					CT_WARN(this,
 					        "Sensor %zu/%zu placed from %zu frames shared with a placed one, the headset turned "
@@ -7866,10 +8174,16 @@ ConstellationTracker::quickPlace(const Device *device,
 	}
 
 	bool all = !q.unplaced.empty();
+	bool any_new = false;
 	for (const CameraKey &key : q.unplaced) {
 		all = all && q.placed.count(key) != 0;
+		any_new = any_new || (q.placed.count(key) != 0 && q.applied.count(key) == 0);
 	}
-	q.ready = all;
+	/*
+	 * Usable at once (QUICK_STILL): the first sensor placed is applied right away, one sensor tracks the headset and
+	 * the controllers; each further one joins as soon as it is placed, against the ones in use (the world stays).
+	 */
+	q.ready = all || (any_new && debug_get_bool_option_constellation_tracker_quick_still());
 }
 
 bool

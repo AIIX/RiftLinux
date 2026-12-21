@@ -83,6 +83,16 @@ add_custom_command(
 	DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/layer.comp ${DEPENDS}
 	)
 list(APPEND SHADER_HEADERS ${LAYER_BLUR_HEADER})
+# Its pre-pass build (RL_BACKDROP_PREPASS): the backdrop blur's pre-passes only, so the view's pass above carries no
+# copies of the layer loop for them.
+set(LAYER_PREPASS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/layer_prepass.comp.h")
+add_custom_command(
+	OUTPUT ${LAYER_PREPASS_HEADER}
+	COMMAND ${GLSLANGVALIDATOR_COMMAND} -V --target-env spirv1.0 -DRL_BACKDROP_BLUR=1 -DRL_BACKDROP_PREPASS=1
+		${CMAKE_CURRENT_SOURCE_DIR}/layer.comp --vn layer_prepass_comp -o ${LAYER_PREPASS_HEADER}
+	DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/layer.comp ${DEPENDS}
+	)
+list(APPEND SHADER_HEADERS ${LAYER_PREPASS_HEADER})
 
 # Create a custom target that depends on the shader headers.
 # This ensures the headers are built before they're needed.

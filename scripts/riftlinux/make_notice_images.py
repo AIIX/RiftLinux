@@ -29,8 +29,17 @@ NOTICES = {
                           "then up and down. Keep going until this notice goes away.\n"
                           "The controllers appear when it is done."),
     "calibration-done": (GREEN, "Sensors measured", "Their places are saved for next time."),
+    # After measuring, when no sensor could tell the floor and it was taken from the head's height.
+    "floor-check": (BLUE, "Check your floor", "The sensors were measured anew and could not tell the floor.\n"
+                                              "Lay a controller on the floor, then press Set floor in the Rift tab."),
     "calibration-failed": (RED, "Measuring the sensors didn't work", "It tries again: face the sensors, turn your head left and right."),
     "display-vrr": (AMBER, "The picture may tear", "NVIDIA and a VRR monitor: run riftlinux-setup nvidia-vrr"),
+    # RiftLinux's own runtime, the headset put on while SteamVR would start on it (the watchdog leaves the runtime be).
+    "steamvr-not-started": (BLUE, "SteamVR wasn't started", "Rift Home or another OpenXR app is using the headset.\n"
+                                                             "To switch, start SteamVR from Steam: that app then closes."),
+    # SteamVR, the headset put on while Rift Home is what putting it on starts (steamvr.start_target app).
+    "rifthome-not-started": (BLUE, "Rift Home wasn't started", "SteamVR is using the headset.\n"
+                                                                "To switch, quit SteamVR, then put the headset on again."),
     # The system around the driver (posted at start, shown when the headset is put on).
     "rt-refused": (AMBER, "Real-time priority refused", "Start Steam from your desktop, not a remote login."),
     "rt-missing": (AMBER, "RealtimeKit is not installed", "Install rtkit: under load the picture may stutter."),
@@ -38,6 +47,22 @@ NOTICES = {
     "controllers-none": (BLUE, "No controllers found yet", "Press a button on each to wake it, or check its battery."),
     "controller-left-none": (BLUE, "Left controller not found", "Press a button to wake it, or check its battery."),
     "controller-right-none": (BLUE, "Right controller not found", "Press a button to wake it, or check its battery."),
+    # The boundary, drawn from the Rift tab (Display & status, Boundary).
+    "boundary-draw": (BLUE, "Draw your boundary",
+                      "Point a controller at the floor: a ring shows where it points.\n"
+                      "Hold the trigger and trace the edge of your play space,\n"
+                      "then let go. You can stay where you are, or sit."),
+    "boundary-done": (GREEN, "Boundary set", "Its walls appear when you come near them. Saved for next time."),
+    "boundary-small": (AMBER, "Boundary set, small play area",
+                       "Games that use the play area get a small one around the centre of the room."),
+    "boundary-too-small": (AMBER, "That boundary is too small", "Draw around at least 1.5 square metres: press Draw again."),
+    "boundary-crossing": (AMBER, "The line crossed itself", "Walk around the edge once, without crossing: press Draw again."),
+    "boundary-origin-outside": (AMBER, "Draw around where you stand",
+                                "Stand in your play space, hold the Oculus button to recentre,\n"
+                                "then press Draw again."),
+    "boundary-stationary": (GREEN, "Stationary boundary set", "A small boundary around where you stand. Saved for next time."),
+    "boundary-removed": (BLUE, "Boundary removed", "No walls; games get a standing space of 2 x 2 m."),
+    "boundary-cancelled": (BLUE, "Drawing the boundary stopped", "Nothing was changed."),
 }
 
 # The welcome panel, shown once after installing: what to know without reading anything first.
@@ -192,6 +217,14 @@ TAB_CARDS = [
         ("closeapp", "button", "Close the application", "Asks the running application to quit, and ends it if it "
                                                         "does not."),
     ]),
+    # On the second page, under Status: SteamVR's boundary, drawn in the headset.
+    ("boundary", "Boundary", [
+        ("bd-draw", "button", "Draw your boundary", "Point a controller at the floor, hold the trigger and trace the "
+                                                    "edge of your play space; let go to finish."),
+        ("bd-stationary", "button", "Stationary boundary", "A small boundary around where you stand, for playing in "
+                                                           "one place."),
+        ("bd-clear", "button", "Remove the boundary", "No walls; games get a standing space of 2 x 2 m."),
+    ]),
 ]
 # Words the status card puts together with numbers (riftlinux_notices.cpp draw_card, the "info" rows).
 TAB_WORDS = {
@@ -319,7 +352,7 @@ def render_tab(out):
     piece(text_block("Now: no HDR content on screen", regular(25), TAB_GREY), "tab-bright-status-off")
     for name, text in (("mute", "Mute"), ("muted", "Muted"), ("setfloor", "Set floor"), ("reset", "Reset"),
                        ("measure", "Measure"), ("close", "Close"), ("switch", "Switch"), ("auto", "Auto"),
-                       ("cancel", "Cancel")):
+                       ("cancel", "Cancel"), ("draw", "Draw"), ("set", "Set"), ("remove", "Remove")):
         piece(text_block(text, bold(30), TAB_WHITE), f"tab-btn-{name}")
     piece(text_block("cm", bold(30), TAB_WHITE), "tab-cm")
     # The IPD notice ("IPD 63.5 mm", put together in the helper with the digits).

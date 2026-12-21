@@ -24,6 +24,7 @@ set(tests
     tests_worker
     tests_pose
     tests_vec3_angle
+    tests_riftlinux
 	)
 if(XRT_HAVE_D3D11)
 	list(APPEND tests tests_aux_d3d_d3d11 tests_comp_client_d3d11)
@@ -51,9 +52,6 @@ if(XRT_HAVE_OPENGL
 	set(_have_opengl_test ON)
 	list(APPEND tests tests_comp_client_opengl)
 endif()
-if(XRT_BUILD_DRIVER_HANDTRACKING)
-	list(APPEND tests tests_levenbergmarquardt)
-endif()
 
 foreach(testname ${tests})
 	add_executable(${testname} ${testname}.cpp)
@@ -66,6 +64,8 @@ endforeach()
 # For tests that require more than just aux_util, link those other libs down here.
 
 target_link_libraries(tests_cxx_wrappers PRIVATE xrt-interfaces)
+# RiftLinux: header-only filters of the Rift driver and the boundary's geometry.
+target_include_directories(tests_riftlinux PRIVATE ${PROJECT_SOURCE_DIR}/src/xrt/drivers/rift)
 target_link_libraries(tests_glue_device PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_traits PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_history_buf PRIVATE aux_math)
@@ -78,18 +78,6 @@ target_link_libraries(tests_pose PRIVATE aux_math)
 target_link_libraries(tests_quat_change_of_basis PRIVATE aux_math)
 target_link_libraries(tests_quat_swing_twist PRIVATE aux_math)
 target_link_libraries(tests_vec3_angle PRIVATE aux_math)
-
-if(XRT_BUILD_DRIVER_HANDTRACKING)
-	target_link_libraries(
-		tests_levenbergmarquardt
-		PRIVATE
-			aux_math
-			t_ht_mercury_includes
-			t_ht_mercury_kine_lm_includes
-			t_ht_mercury
-			t_ht_mercury_kine_lm
-		)
-endif()
 
 if(XRT_HAVE_D3D11)
 	target_link_libraries(tests_aux_d3d_d3d11 PRIVATE aux_d3d)

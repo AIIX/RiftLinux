@@ -17,6 +17,10 @@
 #include "util/u_handles.h"
 #include "util/u_trace_marker.h"
 #include "util/u_limited_unique_id.h"
+#include "util/u_logging.h"
+#include "util/u_time.h"
+
+#include "os/os_time.h"
 
 #include "vk/vk_cmd_pool.h"
 #include "vk/vk_compositor_flags.h"
@@ -29,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <string.h>
 
 
 /*
@@ -658,7 +663,10 @@ comp_swapchain_teardown(struct comp_swapchain *sc)
 XRT_CHECK_RESULT xrt_result_t
 comp_swapchain_shared_init(struct comp_swapchain_shared *cscs, struct vk_bundle *vk)
 {
-	VkResult ret = vk_cmd_pool_init(vk, &cscs->pool, 0);
+	// RiftLinux: swapchain set-up's own queue (vk_bundle::setup_queue) where there is one: the image layout
+	// transitions a new swapchain waits for do not wait behind the compositor's frame on the main queue.
+	struct vk_bundle_queue *queue = vk->setup_queue != NULL ? vk->setup_queue : vk->main_queue;
+	VkResult ret = vk_cmd_pool_init_for_queue(vk, &cscs->pool, 0, queue);
 	if (ret != VK_SUCCESS) {
 		VK_ERROR(vk, "vk_cmd_pool_init: %s", vk_result_string(ret));
 		return XRT_ERROR_VULKAN;
@@ -678,8 +686,24 @@ comp_swapchain_shared_garbage_collect(struct comp_swapchain_shared *cscs)
 {
 	struct comp_swapchain *sc;
 
+	// RiftLinux: swapchains an application let go of, destroyed here (the compositor's thread, after its frame):
+	// slow ones said, with their sizes, as the next frame may wait on them.
+	const int64_t t0_ns = (int64_t)os_monotonic_get_ns();
+	uint32_t count = 0;
+	char sizes[160] = "";
 	while ((sc = u_threading_stack_pop(&cscs->destroy_swapchains))) {
+		const size_t len = strlen(sizes);
+		if (len < sizeof(sizes) - 16) {
+			snprintf(sizes + len, sizeof(sizes) - len, "%s%ux%u", len ? ", " : "", sc->vkic.info.width,
+			         sc->vkic.info.height);
+		}
 		sc->real_destroy(sc);
+		count++;
+	}
+	const int64_t took_ns = (int64_t)os_monotonic_get_ns() - t0_ns;
+	if (count > 0 && took_ns > 3 * U_TIME_1MS_IN_NS) {
+		U_LOG_W("Destroyed %u swapchain(s) in %.1f ms on the compositor's thread: %s", count, (double)took_ns / 1e6,
+		        sizes);
 	}
 }
 

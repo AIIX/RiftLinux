@@ -264,6 +264,70 @@ submit_fallback(struct client_vk_compositor *c, xrt_result_t *out_xret)
  *
  */
 
+//! RiftLinux: frees one destroyed swapchain's images and memory.
+static void
+graveyard_free(struct vk_bundle *vk, struct client_vk_graveyard_entry *e)
+{
+	for (uint32_t i = 0; i < e->count; i++) {
+		if (e->images[i] != VK_NULL_HANDLE) {
+			vk->vkDestroyImage(vk->device, e->images[i], NULL);
+		}
+		if (e->mems[i] != VK_NULL_HANDLE) {
+			vk->vkFreeMemory(vk->device, e->mems[i], NULL);
+		}
+	}
+	free(e);
+}
+
+//! RiftLinux: the graveyard's thread: frees what is handed to it, and everything left when it is stopped.
+static void *
+graveyard_run(void *ptr)
+{
+	struct client_vk_compositor *c = (struct client_vk_compositor *)ptr;
+	struct os_thread_helper *oth = &c->graveyard.oth;
+
+	os_thread_helper_lock(oth);
+	while (true) {
+		struct client_vk_graveyard_entry *e = c->graveyard.head;
+		if (e != NULL) {
+			c->graveyard.head = e->next;
+			os_thread_helper_unlock(oth);
+			graveyard_free(&c->vk, e);
+			os_thread_helper_lock(oth);
+			continue;
+		}
+		if (!os_thread_helper_is_running_locked(oth)) {
+			break;
+		}
+		os_thread_helper_wait_locked(oth);
+	}
+	os_thread_helper_unlock(oth);
+	return NULL;
+}
+
+//! RiftLinux: hands @p e to the graveyard's thread (started at the first use); false: free it yourself.
+static bool
+graveyard_push(struct client_vk_compositor *c, struct client_vk_graveyard_entry *e)
+{
+	struct os_thread_helper *oth = &c->graveyard.oth;
+	if (!oth->initialized) {
+		return false;
+	}
+	os_thread_helper_lock(oth);
+	if (!oth->running) {
+		os_thread_helper_unlock(oth);
+		if (os_thread_helper_start(oth, graveyard_run, c) != 0) {
+			return false;
+		}
+		os_thread_helper_lock(oth);
+	}
+	e->next = c->graveyard.head;
+	c->graveyard.head = e;
+	os_thread_helper_signal_locked(oth);
+	os_thread_helper_unlock(oth);
+	return true;
+}
+
 static void
 client_vk_swapchain_destroy(struct xrt_swapchain *xsc)
 {
@@ -291,6 +355,20 @@ client_vk_swapchain_destroy(struct xrt_swapchain *xsc)
 	}
 	vk_cmd_pool_unlock(&c->pool);
 
+	// RiftLinux: the images and their memory freed on the graveyard's thread (or here when it can't take them).
+	struct client_vk_graveyard_entry *e = U_TYPED_CALLOC(struct client_vk_graveyard_entry);
+	if (e != NULL) {
+		e->count = sc->base.base.image_count;
+		for (uint32_t i = 0; i < e->count; i++) {
+			e->images[i] = sc->base.images[i];
+			e->mems[i] = sc->mems[i];
+			sc->base.images[i] = VK_NULL_HANDLE;
+			sc->mems[i] = VK_NULL_HANDLE;
+		}
+		if (!graveyard_push(c, e)) {
+			graveyard_free(vk, e);
+		}
+	}
 	for (uint32_t i = 0; i < sc->base.base.image_count; i++) {
 		if (sc->base.images[i] != VK_NULL_HANDLE) {
 			vk->vkDestroyImage(vk->device, sc->base.images[i], NULL);
@@ -406,6 +484,11 @@ client_vk_compositor_destroy(struct xrt_compositor *xc)
 
 	struct client_vk_compositor *c = client_vk_compositor(xc);
 	struct vk_bundle *vk = &c->vk;
+
+	// RiftLinux: every destroyed swapchain's images and memory freed before the device can go.
+	if (c->graveyard.oth.initialized) {
+		os_thread_helper_destroy(&c->graveyard.oth);
+	}
 
 	if (c->sync.semaphore != VK_NULL_HANDLE) {
 		vk->vkDestroySemaphore(vk->device, c->sync.semaphore, NULL);
@@ -922,6 +1005,11 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
 		c->base.info.max_texture_size = pdp.limits.maxImageDimension2D;
 	}
 
+	// RiftLinux: destroyed swapchains freed on a thread of their own (started at the first one); without it, at once.
+	if (os_thread_helper_init(&c->graveyard.oth) != 0) {
+		U_ZERO(&c->graveyard.oth);
+	}
+
 	if (!c->renderdoc_enabled) {
 		return c;
 	}
@@ -944,6 +1032,9 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
 	return c;
 
 err_pool:
+	if (c->graveyard.oth.initialized) {
+		os_thread_helper_destroy(&c->graveyard.oth);
+	}
 	vk_cmd_pool_destroy(&c->vk, &c->pool);
 err_mutex:
 	vk_deinit_mutex(&c->vk);

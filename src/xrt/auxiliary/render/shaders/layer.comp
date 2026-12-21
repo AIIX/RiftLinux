@@ -72,6 +72,14 @@ layout(set = 0, binding = 5, std430) buffer restrict HdrStats
 {
 	uint bins[];
 } hdr_stats;
+/*
+ * The same counts per workgroup first (RiftLinux): a pixel adds to its workgroup's bin in shared memory, the workgroup
+ * adds each bin to the frame's once. Integer sums do not depend on their order, so the frame's bins are exactly what
+ * one add per pixel gave, without millions of adds on a few addresses per frame (bright HDR video: 20+ ms on NVIDIA
+ * 620). 16 slots (RENDER_HDR_STATS_SLOTS) of 32 bins.
+ */
+const uint k_hdr_bin_count = 16u * 32u;
+shared uint rl_hdr_bins[k_hdr_bin_count];
 
 #ifdef RL_BACKDROP_BLUR
 /*
@@ -97,9 +105,20 @@ layout(set = 0, binding = 6, std140) uniform restrict BackdropConfig
 	ivec4 info;
 	Backdrop blurs[RL_MAX_BACKDROP_BLURS];
 } backdrop;
+/*
+ * The backdrop blur's two builds (RiftLinux): RL_BACKDROP_PREPASS the pre-passes only (pass >= 0), without it the view's
+ * pass only (pass -1). Each carries one of the two, so neither has the other's copies of the layer loop.
+ */
+#ifdef RL_BACKDROP_PREPASS
+#define RL_PREPASS true
+#else
+#define RL_PREPASS false
+#endif
 layout(push_constant) uniform BackdropPass
 {
 	int pass;
+	// A pre-pass's first pixel in the small image: it runs only over the part its blur reads.
+	ivec2 origin;
 } backdrop_pass;
 // This invocation's place in the view, 0..1 (pixel centres), where the blurred backdrops are sampled.
 vec2 rl_pixel_uv;
@@ -154,6 +173,9 @@ struct Layer {
 	// nits; the mapping's x panel lightness of reference white, y the scene's peak lightness, z shoulder steepness.
 	vec4 hdr_source;
 	vec4 hdr_range;
+
+	// RiftLinux: where the layer can show in this view (view uv: min xy, max zw); outside it, it adds nothing.
+	vec4 bounds;
 };
 layout(set = 0, binding = 3, std140) uniform restrict Config
 {
@@ -164,6 +186,45 @@ layout(set = 0, binding = 3, std140) uniform restrict Config
 	Layer layers[RENDER_MAX_LAYERS];
 } ubo;
 
+// The layer's colour before Auto-HDR (RiftLinux): HDR decoded, colour scale and bias, alpha clamped. @p has_colour
+// from the colour as sampled (premultiplied: alpha above 1/1024).
+vec4 layer_colour_decoded(vec4 rgba, uint layer, out bool has_colour)
+{
+	bool hdr = LAYER.hdr_source.x > 0.5;
+	bool premultiplied = LAYER.layer_data.unpremultiplied_alpha == 0;
+	has_colour = !premultiplied || rgba.a > 1.0 / 1024.0;
+	if (hdr && has_colour) {
+		vec3 c = premultiplied ? rgba.rgb / rgba.a : rgba.rgb;
+		c = decode_hdr(c, LAYER.hdr_source);
+		rgba.rgb = premultiplied ? c * rgba.a : c;
+	}
+
+	rgba = rgba * LAYER.color_scale + LAYER.color_bias;
+	rgba.a = clamp(rgba.a, 0.0, 1.0);
+	return rgba;
+}
+
+// Measured brightness of an HDR layer's pixel, for a peak when no per-scene metadata comes (the workgroup's bins).
+void count_layer_brightness(vec4 rgba, uint layer, bool has_colour)
+{
+	bool hdr = LAYER.hdr_source.x > 0.5;
+	int slot = int(LAYER.hdr_range.w) - 1;
+	if (!hdr || slot < 0 || !has_colour || !(rgba.a > 0.0)) {
+		return;
+	}
+	bool premultiplied = LAYER.layer_data.unpremultiplied_alpha == 0;
+	vec3 c = premultiplied ? rgba.rgb / rgba.a : rgba.rgb;
+	float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+	if (y > 1.0) {
+		uint bin = uint(min(floor(log2(y) * 4.0), 27.0));
+#ifdef RL_BACKDROP_BLUR
+		// The pre-passes' samples are not the view's pixels: not counted.
+		if (!RL_PREPASS)
+#endif
+		atomicAdd(rl_hdr_bins[uint(slot) * 32u + bin], 1u);
+	}
+}
+
 /*
  * A layer's colour (RiftLinux): HDR layers decoded to linear BT.709 with reference white 1.0, colour scale
  * and bias, then Auto-HDR (HDR layers always mapped onto the panel; SDR ones when switched on), each on the colour
@@ -173,31 +234,12 @@ vec4 process_layer_colour(vec4 rgba, uint layer)
 {
 	bool hdr = LAYER.hdr_source.x > 0.5;
 	bool premultiplied = LAYER.layer_data.unpremultiplied_alpha == 0;
-	bool has_colour = !premultiplied || rgba.a > 1.0 / 1024.0;
-	if (hdr && has_colour) {
-		vec3 c = premultiplied ? rgba.rgb / rgba.a : rgba.rgb;
-		c = decode_hdr(c, LAYER.hdr_source);
-		rgba.rgb = premultiplied ? c * rgba.a : c;
-	}
-
-	rgba = rgba * LAYER.color_scale + LAYER.color_bias;
-	rgba.a = clamp(rgba.a, 0.0, 1.0);
+	bool has_colour;
+	rgba = layer_colour_decoded(rgba, layer, has_colour);
+	count_layer_brightness(rgba, layer, has_colour);
 
 	if ((hdr || any(notEqual(LAYER.hdr_params.xyz, vec3(0.0)))) && has_colour && rgba.a > 0.0) {
 		vec3 c = premultiplied ? rgba.rgb / rgba.a : rgba.rgb;
-		// Measured brightness, for a peak when no per-scene metadata comes.
-		int slot = int(LAYER.hdr_range.w) - 1;
-		if (hdr && slot >= 0) {
-			float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-			if (y > 1.0) {
-				uint bin = uint(min(floor(log2(y) * 4.0), 27.0));
-#ifdef RL_BACKDROP_BLUR
-				// The pre-passes' samples are not the view's pixels: not counted.
-				if (backdrop_pass.pass < 0)
-#endif
-				atomicAdd(hdr_stats.bins[uint(slot) * 32u + bin], 1u);
-			}
-		}
 		c = auto_hdr_layer(c, LAYER.hdr_params, LAYER.hdr_source, LAYER.hdr_range);
 		rgba.rgb = premultiplied ? c * rgba.a : c;
 	}
@@ -779,56 +821,126 @@ vec3 backdrop_under(vec3 accum, vec4 rgba, uint layer)
 }
 #endif
 
+// A layer's colour as sampled at @p view_uv (RiftLinux: the sampling of do_layers, shared by its two uses); false:
+// the layer adds nothing here (no-op, or the context half of a quad-views layer, handled with its inset).
+bool rl_sample_layer(vec2 view_uv, uint layer, out vec4 rgba)
+{
+	rgba = vec4(0, 0, 0, 0);
+	switch (LAYER.layer_data.layer_type) {
+	case LAYER_COMP_TYPE_NOOP: return false;
+	case LAYER_COMP_TYPE_QUAD:
+		rgba = do_quad(view_uv, layer);
+		// Quad alpha inversion is done inside
+		break;
+	case LAYER_COMP_TYPE_CYLINDER:
+		rgba = do_cylinder(view_uv, layer);
+		rgba.a = invert_alpha(rgba.a, layer);
+		break;
+	case LAYER_COMP_TYPE_EQUIRECT2:
+		rgba = do_equirect2(view_uv, layer);
+		rgba.a = invert_alpha(rgba.a, layer);
+		break;
+	case LAYER_COMP_TYPE_PROJECTION:
+		rgba = do_projection(view_uv, layer);
+		rgba.a = invert_alpha(rgba.a, layer);
+		rgba = apply_chroma_key(rgba, layer);
+		break;
+	case LAYER_COMP_TYPE_CONTEXT:
+		// The second layer is the inset, which handles both.
+		return false;
+	case LAYER_COMP_TYPE_INSET:
+		float inset_blend_factor = 0.0;
+		vec4 context_rgba = do_projection(view_uv, layer - 1);
+		vec4 inset_rgba = do_projection_inset(view_uv, layer, inset_blend_factor);
+
+		/*
+		 * We handle this here so that any additional effects
+		 * are applied after the two "layers" are blended,
+		 * so the quad views layer is treated as one layer.
+		 */
+		rgba = mix(context_rgba, inset_rgba, inset_blend_factor);
+		rgba = apply_chroma_key(rgba, layer);
+		break;
+	default: break;
+	}
+	return true;
+}
+
+/*
+ * The topmost layer that covers this pixel opaquely (RiftLinux): premultiplied, its alpha as sampled exactly 1.0 and
+ * its alpha scale and bias exactly 1 and 0, so after them still exactly 1 under any rounding; its blend,
+ * accum * (1 - 1) + colour, then leaves nothing of what is under it. Quads, cylinders, equirects and projections
+ * without a chroma key only. 0 when there is none; the bottom layer is never looked at (nothing is under it).
+ */
+uint rl_first_visible_layer(vec2 view_uv, int layer_count)
+{
+	for (int l = layer_count - 1; l >= 1; l--) {
+		uint layer = uint(l);
+		if (any(lessThan(view_uv, LAYER.bounds.xy)) || any(greaterThan(view_uv, LAYER.bounds.zw))) {
+			continue;
+		}
+		if (LAYER.layer_data.unpremultiplied_alpha != 0 || LAYER.color_scale.a != 1.0 || LAYER.color_bias.a != 0.0) {
+			continue;
+		}
+		float a;
+		switch (LAYER.layer_data.layer_type) {
+		case LAYER_COMP_TYPE_QUAD: a = do_quad(view_uv, layer).a; break;
+		case LAYER_COMP_TYPE_CYLINDER: a = invert_alpha(do_cylinder(view_uv, layer).a, layer); break;
+		case LAYER_COMP_TYPE_EQUIRECT2: a = invert_alpha(do_equirect2(view_uv, layer).a, layer); break;
+		case LAYER_COMP_TYPE_PROJECTION:
+			if (LAYER.chroma_key.curve > 0.0) {
+				continue;
+			}
+			a = invert_alpha(do_projection(view_uv, layer).a, layer);
+			break;
+		default: continue;
+		}
+		if (a == 1.0) {
+			return layer;
+		}
+	}
+	return 0u;
+}
+
 vec4 do_layers(vec2 view_uv)
 {
 	vec4 accum = vec4(0, 0, 0, 0);
 
 	int layer_count = ubo.layer_count.x;
+	uint first = 0u;
 #ifdef RL_BACKDROP_BLUR
-	if (backdrop_pass.pass >= 0) {
+	if (RL_PREPASS) {
 		layer_count = min(layer_count, backdrop.blurs[backdrop_pass.pass].index.z);
-	}
+	} else
 #endif
+	{
+		// RiftLinux: the layers under the topmost opaque one cannot change this pixel: not composed.
+		first = rl_first_visible_layer(view_uv, layer_count);
+	}
 	for (uint layer = 0; layer < layer_count; layer++) {
-		vec4 rgba = vec4(0, 0, 0, 0);
-
-		switch (LAYER.layer_data.layer_type) {
-		case LAYER_COMP_TYPE_NOOP:
+		// RiftLinux: outside its rectangle in this view a layer adds nothing (as blending its transparent black):
+		// small windows and controls then cost their own pixels, not the whole view's.
+		if (any(lessThan(view_uv, LAYER.bounds.xy)) || any(greaterThan(view_uv, LAYER.bounds.zw))) {
 			continue;
-		case LAYER_COMP_TYPE_QUAD:
-			rgba = do_quad(view_uv, layer);
-			// Quad alpha inversion is done inside
-			break;
-		case LAYER_COMP_TYPE_CYLINDER:
-			rgba = do_cylinder(view_uv, layer);
-			rgba.a = invert_alpha(rgba.a, layer);
-			break;
-		case LAYER_COMP_TYPE_EQUIRECT2:
-			rgba = do_equirect2(view_uv, layer);
-			rgba.a = invert_alpha(rgba.a, layer);
-			break;
-		case LAYER_COMP_TYPE_PROJECTION:
-			rgba = do_projection(view_uv, layer);
-			rgba.a = invert_alpha(rgba.a, layer);
-			rgba = apply_chroma_key(rgba, layer);
-			break;
-		case LAYER_COMP_TYPE_CONTEXT:
-			// The second layer is the inset, which handles both.
-			continue;
-		case LAYER_COMP_TYPE_INSET:
-			float inset_blend_factor = 0.0;
-			vec4 context_rgba = do_projection(view_uv, layer - 1);
-			vec4 inset_rgba = do_projection_inset(view_uv, layer, inset_blend_factor);
+		}
 
-			/*
-			 * We handle this here so that any additional effects
-			 * are applied after the two "layers" are blended,
-			 * so the quad views layer is treated as one layer.
-			 */
-			rgba = mix(context_rgba, inset_rgba, inset_blend_factor);
-			rgba = apply_chroma_key(rgba, layer);
-			break;
-		default: break;
+		// Hidden under an opaque layer: only an HDR layer's brightness is still counted, as before (it sets the
+		// measured peak); nothing else of it is needed.
+		bool hidden = layer < first;
+		if (hidden && !(LAYER.hdr_source.x > 0.5 && LAYER.hdr_range.w >= 1.0)) {
+			continue;
+		}
+
+		vec4 rgba;
+		if (!rl_sample_layer(view_uv, layer, rgba)) {
+			continue;
+		}
+
+		if (hidden) {
+			bool has_colour;
+			vec4 decoded = layer_colour_decoded(rgba, layer, has_colour);
+			count_layer_brightness(decoded, layer, has_colour);
+			continue;
 		}
 
 		rgba = process_layer_colour(rgba, layer);
@@ -859,9 +971,11 @@ void main()
 	ivec2 extent = ivec2(ubo.view.zw);
 	rl_step = vec2(1.0 / float(extent.x), 1.0 / float(extent.y));
 
-#ifdef RL_BACKDROP_BLUR
-	if (backdrop_pass.pass >= 0) {
+#ifdef RL_BACKDROP_PREPASS
+	{
 		// Pre-pass: one pixel of the small image from four samples of its square of the view, linear light.
+		ix += uint(backdrop_pass.origin.x);
+		iy += uint(backdrop_pass.origin.y);
 		int f = max(backdrop.info.y, 2);
 		ivec2 small = (extent + f - 1) / f;
 		if (ix >= small.x || iy >= small.y) {
@@ -879,22 +993,45 @@ void main()
 		imageStore(target, ivec2(ix, iy), sum * 0.25);
 		return;
 	}
+#endif
+#ifdef RL_BACKDROP_BLUR
 	rl_pixel_uv = (vec2(ix, iy) + 0.5) / vec2(extent);
 #endif
 
-	if (ix >= extent.x || iy >= extent.y) {
-		return;
+	// The workgroup's HDR bins (RiftLinux): only when this view counts any; the same for the whole dispatch.
+	uint hdr_bins_used = uint(max(ubo.layer_count.w, 0)) * 32u;
+	uint group_size = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+	if (hdr_bins_used > 0u) {
+		for (uint i = gl_LocalInvocationIndex; i < hdr_bins_used; i += group_size) {
+			rl_hdr_bins[i] = 0u;
+		}
+		memoryBarrierShared();
+		barrier();
 	}
 
-	vec2 view_uv = position_to_view_uv(extent, ix, iy);
+	// Every invocation reaches the barrier below, so a pixel outside the view skips its work here, not by returning.
+	if (ix < extent.x && iy < extent.y) {
+		vec2 view_uv = position_to_view_uv(extent, ix, iy);
 
-	vec4 colour = do_layers(view_uv);
+		vec4 colour = do_layers(view_uv);
 
-	if (k_do_color_correction && ubo.layer_count.y == 0) {
-		// Do colour correction here since there are no automatic conversion in hardware available.
-		// A linear (float) target stores linear light as it is (RiftLinux, HDR).
-		colour.rgb = from_linear_to_srgb(colour.rgb);
+		if (k_do_color_correction && ubo.layer_count.y == 0) {
+			// Do colour correction here since there are no automatic conversion in hardware available.
+			// A linear (float) target stores linear light as it is (RiftLinux, HDR).
+			colour.rgb = from_linear_to_srgb(colour.rgb);
+		}
+
+		imageStore(target, ivec2(offset.x + ix, offset.y + iy), colour);
 	}
 
-	imageStore(target, ivec2(offset.x + ix, offset.y + iy), colour);
+	if (hdr_bins_used > 0u) {
+		memoryBarrierShared();
+		barrier();
+		for (uint i = gl_LocalInvocationIndex; i < hdr_bins_used; i += group_size) {
+			uint n = rl_hdr_bins[i];
+			if (n != 0u) {
+				atomicAdd(hdr_stats.bins[i], n);
+			}
+		}
+	}
 }

@@ -17,6 +17,7 @@
 
 #include "tracking/t_constellation.h"
 
+#include "constellation/rl_blob_detector.h"
 #include "constellation/t_rift_blobwatch.h"
 #include "constellation/t_constellation_tracker.h"
 
@@ -36,13 +37,7 @@
 #include "rift_sensor/rift_sensor_interface.h"
 #endif
 
-#ifdef XRT_BUILD_DRIVER_PSSENSE
-#include "pssense/pssense_interface.h"
-#endif
 
-#ifdef XRT_BUILD_DRIVER_CONTACTGLOVE
-#include "contactglove/contactglove_interface.h"
-#endif
 
 
 /*
@@ -71,10 +66,6 @@ struct rift_builder
 	struct t_constellation_tracker *constellation_tracker;
 #endif
 
-#ifdef XRT_BUILD_DRIVER_PSSENSE
-	struct xrt_device *pssense_left;
-	struct xrt_device *pssense_right;
-#endif
 };
 
 static struct rift_builder *
@@ -89,11 +80,7 @@ rift_builder(struct xrt_builder *xb)
  *
  */
 
-#ifdef XRT_BUILD_DRIVER_OHMD
-#define DEFAULT_ENABLE false
-#else
 #define DEFAULT_ENABLE true
-#endif
 
 DEBUG_GET_ONCE_LOG_OPTION(rift_log, "RIFT_LOG", U_LOGGING_WARN)
 DEBUG_GET_ONCE_BOOL_OPTION(rift_prober_enable, "RIFT_PROBER_ENABLE", DEFAULT_ENABLE)
@@ -107,16 +94,11 @@ DEBUG_GET_ONCE_BOOL_OPTION(rift_prober_constellation_tracking, "RIFT_PROBER_CONS
 
 #define RIFT_ERROR(p, ...) U_LOG_IFL_E(p->log_level, __VA_ARGS__)
 #define RIFT_WARN(p, ...) U_LOG_IFL_W(p->log_level, __VA_ARGS__)
+#define RIFT_INFO(p, ...) U_LOG_IFL_I(p->log_level, __VA_ARGS__)
 #define RIFT_DEBUG(p, ...) U_LOG_IFL_D(p->log_level, __VA_ARGS__)
 
 static const char *driver_list[] = {
     "rift",
-#ifdef XRT_BUILD_DRIVER_PSSENSE
-    "pssense",
-#endif
-#ifdef XRT_BUILD_DRIVER_CONTACTGLOVE
-    "contactglove",
-#endif
 };
 
 static bool
@@ -183,29 +165,6 @@ rift_estimate_system(struct xrt_builder *xb,
 		estimate->certain.head = true;
 	}
 
-#ifdef XRT_BUILD_DRIVER_PSSENSE
-	struct xrt_prober_device *dev_controller_left =
-	    u_builder_find_prober_device(xpdevs, xpdev_count, PSSENSE_VID, PSSENSE_PID_LEFT, XRT_BUS_TYPE_ANY);
-	if (dev_controller_left != NULL) {
-		estimate->certain.left = true;
-	}
-
-	struct xrt_prober_device *dev_controller_right =
-	    u_builder_find_prober_device(xpdevs, xpdev_count, PSSENSE_VID, PSSENSE_PID_RIGHT, XRT_BUS_TYPE_ANY);
-	if (dev_controller_right != NULL) {
-		estimate->certain.right = true;
-	}
-#endif
-
-#ifdef XRT_BUILD_DRIVER_CONTACTGLOVE
-	dev = u_builder_find_prober_device(xpdevs, xpdev_count, CONTACTGLOVE2_VID, CONTACTGLOVE2_PID, XRT_BUS_TYPE_USB);
-	// All dongles can create two hand devices
-	if (dev != NULL) {
-		estimate->certain.left = true;
-		estimate->certain.right = true;
-	}
-#endif
-
 	RIFT_DEBUG(rb, "Rift builder estimate: head %d, left %d, right %d, extra %d", estimate->certain.head,
 	           estimate->maybe.left, estimate->maybe.right, estimate->maybe.extra_device_count);
 
@@ -213,127 +172,6 @@ rift_estimate_system(struct xrt_builder *xb,
 	U_LOG_CHK_AND_RET(rb->log_level, xret, "xrt_prober_unlock_list");
 
 	return xret;
-}
-
-void
-rift_open_pssense(struct rift_builder *rb,
-                  struct xrt_frame_context *xfctx,
-                  struct xrt_system_devices *xsysd,
-                  struct xrt_prober *xp,
-                  struct xrt_prober_device **xpdevs,
-                  size_t xpdev_count,
-                  struct t_builder_options *tbo)
-{
-#ifdef XRT_BUILD_DRIVER_PSSENSE
-	struct xrt_prober_device *left_xpdev = u_builder_find_prober_device( //
-	    xpdevs,                                                          //
-	    xpdev_count,                                                     //
-	    PSSENSE_VID,                                                     //
-	    PSSENSE_PID_LEFT,                                                //
-	    XRT_BUS_TYPE_ANY);
-
-	if (left_xpdev != NULL) {
-		struct t_timing_event_sink *timing_sink;
-		struct xrt_device *left_xdev = pssense_create(xp, left_xpdev, xfctx, &timing_sink);
-		if (left_xdev == NULL) {
-			RIFT_ERROR(rb, "PS Sense left controller device creation failed.");
-		} else {
-			xsysd->static_xdevs[xsysd->static_xdev_count++] = left_xdev;
-			tbo->left = left_xdev;
-
-			if (rb->timing_event_source != NULL) {
-				t_timing_event_source_add_sink(rb->timing_event_source, timing_sink);
-			}
-
-			rb->pssense_left = left_xdev;
-		}
-	}
-
-	struct xrt_prober_device *right_xpdev = u_builder_find_prober_device( //
-	    xpdevs,                                                           //
-	    xpdev_count,                                                      //
-	    PSSENSE_VID,                                                      //
-	    PSSENSE_PID_RIGHT,                                                //
-	    XRT_BUS_TYPE_ANY);
-
-	if (right_xpdev != NULL) {
-		struct t_timing_event_sink *timing_sink;
-		struct xrt_device *right_xdev = pssense_create(xp, right_xpdev, xfctx, &timing_sink);
-		if (right_xdev == NULL) {
-			RIFT_ERROR(rb, "PS Sense right controller device creation failed.");
-		} else {
-			xsysd->static_xdevs[xsysd->static_xdev_count++] = right_xdev;
-			tbo->right = right_xdev;
-
-			if (rb->timing_event_source != NULL) {
-				t_timing_event_source_add_sink(rb->timing_event_source, timing_sink);
-			}
-
-			rb->pssense_right = right_xdev;
-		}
-	}
-#endif
-}
-
-void
-rift_open_contactglove(struct rift_builder *rb,
-                       struct xrt_system_devices *xsysd,
-                       struct xrt_prober *xp,
-                       struct xrt_prober_device **xpdevs,
-                       size_t xpdev_count,
-                       struct t_builder_options *tbo)
-{
-#ifdef XRT_BUILD_DRIVER_CONTACTGLOVE
-	xrt_result_t ret;
-
-	struct xrt_prober_device *dongle_xpdev = u_builder_find_prober_device( //
-	    xpdevs,                                                            //
-	    xpdev_count,                                                       //
-	    CONTACTGLOVE2_VID,                                                 //
-	    CONTACTGLOVE2_PID,                                                 //
-	    XRT_BUS_TYPE_USB);
-
-	if (dongle_xpdev == NULL) {
-		return;
-	}
-
-	unsigned char serial_number[64] = {0};
-	ret = xrt_prober_get_string_descriptor(xp, dongle_xpdev, XRT_PROBER_STRING_SERIAL_NUMBER, serial_number,
-	                                       sizeof(serial_number));
-	if (ret < 0) {
-		RIFT_WARN(rb, "Failed to get ContactGlove dongle serial number with code %d. Setting default.", ret);
-		snprintf((char *)serial_number, sizeof(serial_number), "contactglove_serial");
-	}
-
-	struct os_serial_device *contactglove_dongle_serial;
-	ret = xrt_prober_open_serial_device(xp, dongle_xpdev, &CONTACTGLOVE2_SERIAL_PARAMETERS,
-	                                    &contactglove_dongle_serial);
-	if (ret == 0) {
-		struct contactglove_dongle *dongle;
-
-		ret = contactglove_create(CONTACTGLOVE_TYPE_CONTACTGLOVE2, (char *)serial_number,
-		                          contactglove_dongle_serial, &dongle,
-		                          xsysd->static_xdevs + xsysd->static_xdev_count);
-
-		if (ret > 0) {
-			xsysd->static_xdev_count += ret;
-
-			// Fill in the devices into the static xdev array.
-			tbo->left = xsysd->static_xdevs[xsysd->static_xdev_count - 2];
-			tbo->right = xsysd->static_xdevs[xsysd->static_xdev_count - 1];
-
-			// Set the hand tracking roles to the gloves
-			tbo->hand_tracking.unobstructed.left = tbo->left;
-			tbo->hand_tracking.unobstructed.right = tbo->right;
-			RIFT_DEBUG(rb, "Created ContactGlove devices for serial number %s", serial_number);
-		} else {
-			RIFT_ERROR(rb, "Failed to create ContactGlove devices with code %d.", ret);
-			os_serial_destroy(contactglove_dongle_serial);
-		}
-	} else {
-		RIFT_ERROR(rb, "Failed to open ContactGlove dongle serial device with code %d.", ret);
-	}
-#endif
 }
 
 static void
@@ -344,23 +182,6 @@ add_devices_to_constellation_tracker(struct rift_builder *rb)
 		RIFT_ERROR(rb, "Failed to add Rift HMD to constellation tracker with code %d", ret);
 	}
 
-#ifdef XRT_BUILD_DRIVER_PSSENSE
-	if (rb->pssense_left != NULL) {
-		ret = pssense_add_to_constellation_tracker(rb->pssense_left, rb->constellation_tracker);
-		if (ret != 0) {
-			RIFT_ERROR(rb, "Failed to add PS Sense left controller to constellation tracker with code %d",
-			           ret);
-		}
-	}
-
-	if (rb->pssense_right != NULL) {
-		ret = pssense_add_to_constellation_tracker(rb->pssense_right, rb->constellation_tracker);
-		if (ret != 0) {
-			RIFT_ERROR(rb, "Failed to add PS Sense right controller to constellation tracker with code %d",
-			           ret);
-		}
-	}
-#endif
 }
 
 static xrt_result_t
@@ -465,9 +286,6 @@ rift_open_system_impl(struct xrt_builder *xb,
 			}
 		}
 	}
-
-	rift_open_pssense(rb, xfctx, xsysd, xp, xpdevs, xpdev_count, tbo);
-	rift_open_contactglove(rb, xsysd, xp, xpdevs, xpdev_count, tbo);
 
 	xret = xrt_prober_unlock_list(xp, &xpdevs);
 	if (xret != XRT_SUCCESS) {
@@ -593,15 +411,20 @@ rift_open_system_impl(struct xrt_builder *xb,
 			};
 			rift_sensor_get_calibration(sensor, &params.camera_calibration);
 
-			ret = t_rift_blobwatch_create(&params, xfctx, blob_sink, &frame_sink, blobwatch);
+			// settings.json tracking.blob_detector (RIFTLINUX_BLOB_DETECTOR): "v2" our detector (the default), "original"
+			// the earlier one.
+			if (rl_blob_detector_enabled()) {
+				RIFT_INFO(rb, "Sensor %u: blob detector v2", i);
+				ret = rl_blob_detector_create(&params, xfctx, blob_sink, &frame_sink, blobwatch);
+			} else {
+				RIFT_INFO(rb, "Sensor %u: blob detector original", i);
+				ret = t_rift_blobwatch_create(&params, xfctx, blob_sink, &frame_sink, blobwatch);
+			}
 			if (ret != 0) {
 				RIFT_WARN(rb, "Failed to create Rift blobwatch for sensor %u with code %d", i, ret);
 				continue;
 			}
 
-#ifdef XRT_FEATURE_RERUN
-			t_rift_blobwatch_set_rerun_data(*blobwatch, rb->constellation_tracker, 0, rb->num_sensors);
-#endif
 
 			u_sink_create_format_converter(xfctx, XRT_FORMAT_L8, frame_sink, &frame_sink);
 

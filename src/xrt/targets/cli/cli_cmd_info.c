@@ -113,21 +113,12 @@ cli_cmd_info(int argc, const char **argv)
 
 	P(" :: Built modules and drivers\n");
 
-#ifdef XRT_BUILD_DRIVER_HANDTRACKING
-	PT("ht\n");
-#endif
 
-#ifdef XRT_BUILD_DRIVER_DEPTHAI
-	PT("depthai\n");
-#endif
 
 #ifdef XRT_BUILD_DRIVER_V4L2
 	PT("v4l2\n");
 #endif
 
-#ifdef XRT_BUILD_DRIVER_VF
-	PT("vf\n");
-#endif
 
 
 	/*

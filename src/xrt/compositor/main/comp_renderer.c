@@ -54,6 +54,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <inttypes.h>
+#include <unistd.h>
 #include <assert.h>
 #include <math.h>
 
@@ -146,6 +148,24 @@ struct comp_renderer
 	 */
 	bool black;
 	bool black_shown;
+
+	/*!
+	 * RiftLinux, the frame log (RIFTLINUX_FRAME_LOG=1): this frame's display time, head pose and the first equirect
+	 * and quad layer's poses, as the frame's poses were made; written out once the frame is shown.
+	 */
+	struct
+	{
+		bool valid;
+		int64_t display_ns;
+		uint32_t layers;
+		struct xrt_pose head, equirect, quad;
+		bool have_equirect, have_quad;
+	} frame_log;
+
+	//! RiftLinux, the slow-frame log: inside the frame's recording, when the poses were made and recording ended.
+	int64_t slow_pose_ns, slow_recorded_ns;
+	//! RiftLinux, the slow-frame log: inside the submit, the last frame's fence, the queue's lock, vkQueueSubmit.
+	int64_t slow_fence_ms_x100, slow_lock_ms_x100, slow_call_ms_x100;
 
 	/*!
 	 * RiftLinux: the memory screenshots read the views back into (u_screenshot.h), made on the asking thread by
@@ -928,7 +948,9 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	 */
 
 	// Wait for the last fence, if any.
+	const int64_t t_fence_ns = (int64_t)os_monotonic_get_ns();
 	renderer_wait_for_last_fence(r);
+	r->slow_fence_ms_x100 = ((int64_t)os_monotonic_get_ns() - t_fence_ns) / 10000;
 	assert(r->fenced_buffer < 0);
 
 	assert(r->acquired_buffer >= 0);
@@ -974,7 +996,17 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	 * us avoid taking a lot of locks. The queue lock will be taken by
 	 * @ref vk_cmd_submit_locked tho.
 	 */
-	ret = vk_cmd_submit_locked(vk, vk->main_queue, 1, &builder.submit_info, r->fences[r->acquired_buffer]);
+	// RiftLinux: as vk_cmd_submit_locked, timed apart (the queue's lock, the driver's submit) for the slow-frame log.
+	const int64_t t_lock_ns = (int64_t)os_monotonic_get_ns();
+	vk_queue_lock(vk->main_queue);
+	const int64_t t_locked_ns = (int64_t)os_monotonic_get_ns();
+	ret = vk->vkQueueSubmit(vk->main_queue->queue, 1, &builder.submit_info, r->fences[r->acquired_buffer]);
+	vk_queue_unlock(vk->main_queue);
+	r->slow_lock_ms_x100 = (t_locked_ns - t_lock_ns) / 10000;
+	r->slow_call_ms_x100 = ((int64_t)os_monotonic_get_ns() - t_locked_ns) / 10000;
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "vkQueueSubmit: %s", vk_result_string(ret));
+	}
 	if (motion_semaphore != VK_NULL_HANDLE) {
 		render_motion_submitted(&r->c->nr, ret == VK_SUCCESS);
 	}
@@ -1072,6 +1104,10 @@ renderer_present_swapchain_image(struct comp_renderer *r, uint64_t desired_prese
 	return true;
 }
 
+// RiftLinux, the frame log (defined below, with its capture).
+static void
+frame_log_write(struct comp_renderer *r, int64_t desired_present_ns, int64_t shown_ns);
+
 static void
 renderer_wait_for_present(struct comp_renderer *r, uint64_t desired_present_time_ns)
 {
@@ -1112,6 +1148,7 @@ renderer_wait_for_present(struct comp_renderer *r, uint64_t desired_present_time
 
 	// How long did it take?
 	uint64_t after_ns = os_monotonic_get_ns();
+	frame_log_write(r, (int64_t)desired_present_time_ns, (int64_t)after_ns);
 
 	/*
 	 * Make sure we at least waited 1ms before warning. Then check
@@ -1204,6 +1241,99 @@ renderer_fini(struct comp_renderer *r)
 /*!
  * @pre render_gfx_init(render, &c->nr)
  */
+/*
+ * RiftLinux, the frame log: with RIFTLINUX_FRAME_LOG=1 each frame's display time, when it was shown, the head pose it
+ * was drawn for and the first equirect and the largest quad layer's poses (in the compositor's space) go into
+ * ~/.cache/riftlinux/frames-<program>-<pid>.csv, for at most a few minutes: whether the head pose, an application's
+ * layer poses or neither jumps from frame to frame.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(rl_frame_log, "RIFTLINUX_FRAME_LOG", false)
+
+static void
+frame_log_capture(struct comp_renderer *r, const struct xrt_pose *head, const struct comp_layer *layers, uint32_t count)
+{
+	if (!debug_get_bool_option_rl_frame_log()) {
+		return;
+	}
+	r->frame_log.valid = true;
+	r->frame_log.display_ns = (int64_t)r->c->frame.rendering.predicted_display_time_ns;
+	r->frame_log.layers = count;
+	r->frame_log.head = *head;
+	r->frame_log.have_equirect = false;
+	r->frame_log.have_quad = false;
+	float largest = 0.0f;
+	for (uint32_t i = 0; i < count; i++) {
+		const struct xrt_layer_data *d = &layers[i].data;
+		if (d->type == XRT_LAYER_EQUIRECT2 && !r->frame_log.have_equirect) {
+			r->frame_log.equirect = d->equirect2.pose;
+			r->frame_log.have_equirect = true;
+		} else if (d->type == XRT_LAYER_QUAD && d->quad.size.x * d->quad.size.y > largest) {
+			// The largest window (the first quad is often a small control).
+			largest = d->quad.size.x * d->quad.size.y;
+			r->frame_log.quad = d->quad.pose;
+			r->frame_log.have_quad = true;
+		}
+	}
+}
+
+static void
+frame_log_write(struct comp_renderer *r, int64_t desired_present_ns, int64_t shown_ns)
+{
+	static FILE *f = NULL;
+	static bool failed = false;
+	static uint32_t lines = 0;
+	if (!r->frame_log.valid || failed || lines > 30000) {
+		return;
+	}
+	r->frame_log.valid = false;
+	if (f == NULL) {
+		const char *cache = getenv("XDG_CACHE_HOME");
+		const char *home = getenv("HOME");
+		char comm[32] = "program";
+		FILE *cf = fopen("/proc/self/comm", "r");
+		if (cf != NULL) {
+			if (fgets(comm, sizeof(comm), cf) != NULL) {
+				comm[strcspn(comm, "\n /")] = '\0';
+			}
+			fclose(cf);
+		}
+		char path[512];
+		if (cache != NULL && cache[0] != '\0') {
+			snprintf(path, sizeof(path), "%s/riftlinux/frames-%s-%d.csv", cache, comm, (int)getpid());
+		} else if (home != NULL) {
+			snprintf(path, sizeof(path), "%s/.cache/riftlinux/frames-%s-%d.csv", home, comm, (int)getpid());
+		} else {
+			failed = true;
+			return;
+		}
+		f = fopen(path, "w");
+		if (f == NULL) {
+			failed = true;
+			return;
+		}
+		COMP_INFO(r->c, "Frame log: %s", path);
+		fprintf(f,
+		        "display_ns,desired_present_ns,shown_ns,layers,hqx,hqy,hqz,hqw,hpx,hpy,hpz,"
+		        "eqx,eqy,eqz,eqw,epx,epy,epz,qqx,qqy,qqz,qqw,qpx,qpy,qpz\n");
+	}
+	const struct xrt_pose *h = &r->frame_log.head;
+	const struct xrt_pose z = XRT_POSE_IDENTITY;
+	const struct xrt_pose *e = r->frame_log.have_equirect ? &r->frame_log.equirect : &z;
+	const struct xrt_pose *q = r->frame_log.have_quad ? &r->frame_log.quad : &z;
+	fprintf(f,
+	        "%" PRId64 ",%" PRId64 ",%" PRId64
+	        ",%u,%.7f,%.7f,%.7f,%.7f,%.5f,%.5f,%.5f,%.7f,%.7f,%.7f,%.7f,%.5f,%.5f,%.5f,"
+	        "%.7f,%.7f,%.7f,%.7f,%.5f,%.5f,%.5f\n",
+	        r->frame_log.display_ns, desired_present_ns, shown_ns, r->frame_log.layers, h->orientation.x,
+	        h->orientation.y, h->orientation.z, h->orientation.w, h->position.x, h->position.y, h->position.z,
+	        e->orientation.x, e->orientation.y, e->orientation.z, e->orientation.w, e->position.x, e->position.y,
+	        e->position.z, q->orientation.x, q->orientation.y, q->orientation.z, q->orientation.w, q->position.x,
+	        q->position.y, q->position.z);
+	if (++lines % 900 == 0) {
+		fflush(f);
+	}
+}
+
 static XRT_CHECK_RESULT VkResult
 dispatch_graphics(struct comp_renderer *r,
                   struct render_gfx *render,
@@ -1244,6 +1374,8 @@ dispatch_graphics(struct comp_renderer *r,
 	    world_poses_scanout_end,   //
 	    eye_poses,                 //
 	    render->r->view_count);    //
+	r->slow_pose_ns = (int64_t)os_monotonic_get_ns();
+	frame_log_capture(r, &world_poses_scanout_begin[0], layers, layer_count);
 
 	// Does everything.
 	chl_frame_state_gfx_default_pipeline( //
@@ -1305,6 +1437,8 @@ dispatch_compute(struct comp_renderer *r,
 	    world_poses_scanout_end,   //
 	    eye_poses,                 //
 	    render->r->view_count);    //
+	r->slow_pose_ns = (int64_t)os_monotonic_get_ns();
+	frame_log_capture(r, &world_poses_scanout_begin[0], layers, layer_count);
 
 	// Target Vulkan resources..
 	VkImage target_image = r->c->target->images[r->acquired_buffer].handle;
@@ -1334,6 +1468,8 @@ dispatch_compute(struct comp_renderer *r,
 	    target_final_layout,             //
 	    target_viewport_datas);          //
 
+	r->slow_recorded_ns = (int64_t)os_monotonic_get_ns();
+
 	// Everything is ready, submit to the queue.
 	ret = renderer_submit_queue(r, render->r->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	VK_CHK_AND_RET(ret, "renderer_submit_queue");
@@ -1347,6 +1483,131 @@ dispatch_compute(struct comp_renderer *r,
  * Interface functions.
  *
  */
+
+/*
+ * Compositor GPU time (RiftLinux): each frame's GPU work, the layer pass in it (all layers composed into the scratch
+ * images, frosted glass included) and the rest (lens pass, Auto-HDR, panel uniformity), summed up every 10 s. The
+ * pacer plans a fixed few milliseconds for the compositor: frames whose work takes longer are shown late, and those
+ * near a whole refresh miss it.
+ */
+static void
+sort_ms(float *v, uint32_t n)
+{
+	// Insertion sort: at most a thousand values every 10 s.
+	for (uint32_t i = 1; i < n; i++) {
+		const float x = v[i];
+		uint32_t j = i;
+		while (j > 0 && v[j - 1] > x) {
+			v[j] = v[j - 1];
+			j--;
+		}
+		v[j] = x;
+	}
+}
+
+static void
+log_compositor_gpu(struct comp_renderer *r, uint64_t gpu_start_ns, uint64_t gpu_end_ns, uint32_t layer_count)
+{
+	struct comp_compositor *c = r->c;
+	static struct
+	{
+		int64_t start_ns;
+		uint32_t count, layered, glass, layers_sum;
+		float whole[1024], pass[1024], rest[1024], glass_pass[1024];
+	} st;
+
+	const int64_t now_ns = (int64_t)os_monotonic_get_ns();
+	if (st.start_ns == 0) {
+		st.start_ns = now_ns;
+	}
+	const float whole_ms = gpu_end_ns > gpu_start_ns ? (float)((double)(gpu_end_ns - gpu_start_ns) / 1e6) : 0.0f;
+	if (st.count < ARRAY_SIZE(st.whole)) {
+		st.whole[st.count] = whole_ms;
+	}
+	st.count++;
+
+	uint64_t pass_ns = 0;
+	if (render_resources_get_layer_pass_duration(&c->nr, &pass_ns) && st.layered < ARRAY_SIZE(st.pass)) {
+		const float pass_ms = (float)((double)pass_ns / 1e6);
+		st.pass[st.layered] = pass_ms;
+		st.rest[st.layered] = whole_ms > pass_ms ? whole_ms - pass_ms : 0.0f;
+		st.layered++;
+		st.layers_sum += layer_count;
+		if (c->nr.frame_backdrop && st.glass < ARRAY_SIZE(st.glass_pass)) {
+			st.glass_pass[st.glass++] = pass_ms;
+		}
+	}
+
+	if (now_ns - st.start_ns < 10LL * U_TIME_1S_IN_NS) {
+		return;
+	}
+	const uint32_t n = st.count < ARRAY_SIZE(st.whole) ? st.count : (uint32_t)ARRAY_SIZE(st.whole);
+	sort_ms(st.whole, n);
+	sort_ms(st.pass, st.layered);
+	sort_ms(st.rest, st.layered);
+	sort_ms(st.glass_pass, st.glass);
+#define RL_MED(a, k) ((k) ? (a)[(k) / 2] : 0.0f)
+#define RL_P90(a, k) ((k) ? (a)[(k) * 9 / 10] : 0.0f)
+#define RL_TOP(a, k) ((k) ? (a)[(k) - 1] : 0.0f)
+	COMP_INFO(
+	    c,
+	    "Compositor GPU: %u frames, whole median %.2f ms, 90 %% %.2f, max %.2f; layer pass in %u frames (%.1f "
+	    "layers a frame) median %.2f, 90 %% %.2f, max %.2f; frosted glass in %u, their layer pass median %.2f, "
+	    "max %.2f; the rest (lens pass, Auto-HDR, uniformity) median %.2f, max %.2f",
+	    st.count, RL_MED(st.whole, n), RL_P90(st.whole, n), RL_TOP(st.whole, n), st.layered,
+	    st.layered ? (double)st.layers_sum / st.layered : 0.0, RL_MED(st.pass, st.layered),
+	    RL_P90(st.pass, st.layered), RL_TOP(st.pass, st.layered), st.glass, RL_MED(st.glass_pass, st.glass),
+	    RL_TOP(st.glass_pass, st.glass), RL_MED(st.rest, st.layered), RL_TOP(st.rest, st.layered));
+#undef RL_MED
+#undef RL_P90
+#undef RL_TOP
+	memset(&st, 0, sizeof(st));
+}
+
+/*
+ * RiftLinux, the slow-frame log: a frame whose own work (from taking the frame to the end of its clean-up, not the
+ * wait for it to be shown) took longer than a refresh misses it; each such frame says where the time went, at most
+ * twice a second (the rest counted into the next line).
+ */
+static void
+log_slow_frame(struct comp_renderer *r,
+               int64_t start_ns,
+               int64_t ready_ns,
+               int64_t submitted_ns,
+               int64_t presented_ns,
+               int64_t idle_ns,
+               int64_t mura_ns,
+               int64_t done_ns,
+               uint32_t layer_count)
+{
+	static int64_t last_log_ns = 0;
+	static uint32_t unlogged = 0;
+	const int64_t total_ns = done_ns - start_ns;
+	if (total_ns < r->c->frame_interval_ns) {
+		return;
+	}
+	if (done_ns - last_log_ns < U_TIME_1S_IN_NS / 2) {
+		unlogged++;
+		return;
+	}
+	last_log_ns = done_ns;
+	// Inside "record and submit": the poses, the recording, the queue's submit (0 when not taken).
+	const int64_t pose_ns = r->slow_pose_ns > ready_ns ? r->slow_pose_ns : ready_ns;
+	const int64_t recorded_ns = r->slow_recorded_ns > pose_ns ? r->slow_recorded_ns : pose_ns;
+	COMP_INFO(r->c,
+	          "Slow frame: %.1f ms (%u layers): ready %.1f, record and submit %.1f (poses %.1f, recording %.1f, "
+	          "submit %.1f: last frame's fence %.2f, queue lock %.2f, vkQueueSubmit %.2f), present %.1f, GPU %.1f, "
+	          "panel calibration %.1f, the rest %.1f%s",
+	          (double)total_ns / 1e6, layer_count, (double)(ready_ns - start_ns) / 1e6,
+	          (double)(submitted_ns - ready_ns) / 1e6, (double)(pose_ns - ready_ns) / 1e6,
+	          (double)(recorded_ns - pose_ns) / 1e6, (double)(submitted_ns - recorded_ns) / 1e6,
+	          (double)r->slow_fence_ms_x100 / 100.0, (double)r->slow_lock_ms_x100 / 100.0,
+	          (double)r->slow_call_ms_x100 / 100.0,
+	          (double)(presented_ns - submitted_ns) / 1e6, (double)(idle_ns - presented_ns) / 1e6,
+	          (double)(mura_ns - idle_ns) / 1e6, (double)(done_ns - mura_ns) / 1e6,
+	          unlogged > 0 ? " (and more since the last line)" : "");
+	unlogged = 0;
+}
 
 XRT_CHECK_RESULT xrt_result_t
 comp_renderer_draw(struct comp_renderer *r)
@@ -1362,6 +1623,9 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	// Move waited frame to rendering frame, clear waited.
 	comp_frame_move_and_clear_locked(&c->frame.rendering, &c->frame.waited);
+
+	// RiftLinux, the slow-frame log: when this frame's own work took longer than a refresh, where it went.
+	const int64_t t_start_ns = (int64_t)os_monotonic_get_ns();
 
 	// Tell the target we are starting to render, for frame timing.
 	comp_target_mark_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
@@ -1388,6 +1652,7 @@ comp_renderer_draw(struct comp_renderer *r)
 	}
 
 	comp_target_update_timings(ct);
+	const int64_t t_ready_ns = (int64_t)os_monotonic_get_ns();
 
 	// Hardcoded for now.
 	const uint32_t view_count = c->nr.view_count;
@@ -1414,6 +1679,8 @@ comp_renderer_draw(struct comp_renderer *r)
 	    &c->scratch);     //
 
 	bool use_compute = r->settings->use_compute;
+	r->slow_pose_ns = 0;
+	r->slow_recorded_ns = 0;
 	struct render_gfx render_g = {0};
 	struct render_compute render_c = {0};
 
@@ -1428,6 +1695,7 @@ comp_renderer_draw(struct comp_renderer *r)
 	if (res != VK_SUCCESS) {
 		return XRT_ERROR_VULKAN;
 	}
+	const int64_t t_submitted_ns = (int64_t)os_monotonic_get_ns();
 
 #ifdef XRT_FEATURE_WINDOW_PEEK
 	if (c->peek) {
@@ -1463,6 +1731,7 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	bool present_success = renderer_present_swapchain_image(r, c->frame.rendering.desired_present_time_ns,
 	                                                        c->frame.rendering.present_slop_ns);
+	const int64_t t_presented_ns = (int64_t)os_monotonic_get_ns();
 	if (present_success && r->black != r->black_shown) {
 		r->black_shown = r->black;
 		u_notice_set_display_black(r->black);
@@ -1513,10 +1782,12 @@ comp_renderer_draw(struct comp_renderer *r)
 	 * This is done after a swap so isn't time critical.
 	 */
 	renderer_wait_queue_idle(r);
+	const int64_t t_idle_ns = (int64_t)os_monotonic_get_ns();
 
 	// RiftLinux, panel uniformity: a calibration built or replaced while running (riftlinux-setup uniformity) is
 	// loaded here, with the queue idle: nothing in flight reads the maps it replaces.
 	render_mura_reload_if_changed(&c->nr, c->xdev->serial, os_monotonic_get_ns());
+	const int64_t t_mura_ns = (int64_t)os_monotonic_get_ns();
 
 	if (screenshot) {
 		renderer_screenshot(r, &frame_state, view_count);
@@ -1538,6 +1809,7 @@ comp_renderer_draw(struct comp_renderer *r)
 		if (render_resources_get_timestamps(&c->nr, &gpu_start_ns, &gpu_end_ns)) {
 			uint64_t now_ns = os_monotonic_get_ns();
 			comp_target_info_gpu(ct, frame_id, gpu_start_ns, gpu_end_ns, now_ns);
+			log_compositor_gpu(r, gpu_start_ns, gpu_end_ns, r->black ? 0 : c->base.layer_accum.layer_count);
 		}
 	}
 
@@ -1551,6 +1823,10 @@ comp_renderer_draw(struct comp_renderer *r)
 	} else {
 		render_gfx_fini(&render_g);
 	}
+
+	const int64_t t_done_ns = (int64_t)os_monotonic_get_ns();
+	log_slow_frame(r, t_start_ns, t_ready_ns, t_submitted_ns, t_presented_ns, t_idle_ns, t_mura_ns, t_done_ns,
+	               r->black ? 0 : c->base.layer_accum.layer_count);
 
 	if (present_success) {
 		renderer_wait_for_present(r, desired_present_time_ns);

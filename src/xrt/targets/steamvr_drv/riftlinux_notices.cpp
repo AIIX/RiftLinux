@@ -47,6 +47,7 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
+#include "riftlinux/rl_boundary.hpp"
 #include "riftlinux/rl_pulse.hpp"
 #include "riftlinux/rl_steam.hpp"
 #include "riftlinux/rl_tab.hpp"
@@ -1138,6 +1139,512 @@ using rl::Pulse;
  * its frames shown later than SteamVR planned (judder), from SteamVR's own timings of the game's frames. One read a
  * second, and only while the card's switch is on.
  */
+/*!
+ * The Rift tab's Boundary card: SteamVR's room drawn in the headset. Draw: once the dashboard is closed (the driver
+ * closes it) and the trigger that pressed the button is let go, the line a held trigger traces (either controller, where it points on the floor of SteamVR's standing space, as Guardian does)
+ * is shown as SteamVR's boundary while it is drawn (its working copy), checked when the trigger is let go
+ * (rl_boundary.hpp) and kept as SteamVR's room (CommitWorkingCopy: chaperone_info.vrchap). Stationary: a square
+ * around where the headset is. Remove: no walls.
+ */
+class BoundarySetup
+{
+public:
+	BoundarySetup(vr::IVRSystem *system, vr::IVRChaperoneSetup *setup, vr::IVROverlay *overlay)
+	    : system_(system), setup_(setup), overlay_(overlay)
+	{}
+
+	bool
+	drawing() const
+	{
+		return state_ != State::Idle;
+	}
+
+	void
+	set_tell(void (*tell)(const char *))
+	{
+		tell_ = tell;
+	}
+
+	//! The notice to show, or nullptr without SteamVR's chaperone setup.
+	const char *
+	start_draw(double t)
+	{
+		if (system_ == nullptr || setup_ == nullptr) {
+			return nullptr;
+		}
+		setup_->RevertWorkingCopy();
+		trace_ = rl::boundary::Trace{};
+		state_ = State::Waiting;
+		released_ = false;
+		started_at_ = t;
+		have_cursor_ = false;
+		floor_hide_at_ = -1.0;
+		show_floor(t, nullptr);
+		fprintf(stderr, "riftlinux-notices: boundary: drawing, waiting for a trigger\n");
+		return "boundary-draw";
+	}
+
+	const char *
+	stationary()
+	{
+		if (system_ == nullptr || setup_ == nullptr) {
+			return nullptr;
+		}
+		vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount];
+		system_->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0.0f, poses,
+		                                         vr::k_unMaxTrackedDeviceCount);
+		const vr::TrackedDevicePose_t &hmd = poses[vr::k_unTrackedDeviceIndex_Hmd];
+		if (!hmd.bPoseIsValid) {
+			return "boundary-cancelled";
+		}
+		const auto &m = hmd.mDeviceToAbsoluteTracking.m;
+		setup_->RevertWorkingCopy();
+		commit(rl::boundary::stationary(rl::boundary::P{m[0][3], m[2][3]}), "stationary");
+		return "boundary-stationary";
+	}
+
+	const char *
+	clear()
+	{
+		if (setup_ == nullptr) {
+			return nullptr;
+		}
+		state_ = State::Idle;
+		setup_->RevertWorkingCopy();
+		setup_->SetWorkingCollisionBoundsInfo(nullptr, 0);
+		setup_->SetWorkingPlayAreaSize(2.0f, 2.0f);
+		setup_->CommitWorkingCopy(vr::EChaperoneConfigFile_Live);
+		save_room(nullptr);
+		fprintf(stderr, "riftlinux-notices: boundary removed\n");
+		return "boundary-removed";
+	}
+
+	//! Every frame while drawing: the notice when it ends (set, refused, given up), else nullptr.
+	const char *
+	tick(double t)
+	{
+		if (state_ == State::Idle) {
+			if (floor_hide_at_ > 0.0 && t >= floor_hide_at_ && floor_ != vr::k_ulOverlayHandleInvalid) {
+				overlay_->HideOverlay(floor_);
+				floor_hide_at_ = -1.0;
+			}
+			return nullptr;
+		}
+		// Predicted to about when the frame shows, so the ring keeps up with the hand.
+		vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount];
+		system_->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0.025f, poses,
+		                                         vr::k_unMaxTrackedDeviceCount);
+		if (state_ == State::Waiting) {
+			int held = -1;
+			for (vr::TrackedDeviceIndex_t i = 1; i < vr::k_unMaxTrackedDeviceCount; i++) {
+				if (system_->GetTrackedDeviceClass(i) != vr::TrackedDeviceClass_Controller || !poses[i].bPoseIsValid) {
+					continue;
+				}
+				// Where a controller points on the floor, shown before drawing starts.
+				rl::boundary::P hit;
+				if (floor_point(poses[i].mDeviceToAbsoluteTracking, hit)) {
+					cursor_ = hit;
+					have_cursor_ = true;
+				}
+				if (trigger(i)) {
+					held = static_cast<int>(i);
+					break;
+				}
+			}
+			move_cursor();
+			// The dashboard is closed (the driver closes it) and the trigger that pressed Draw let go first.
+			if (overlay_ != nullptr && overlay_->IsDashboardVisible()) {
+				released_ = false;
+			} else if (held < 0) {
+				released_ = true;
+			} else if (released_) {
+				state_ = State::Tracing;
+				smooth_started_ = false;
+				controller_ = static_cast<vr::TrackedDeviceIndex_t>(held);
+				fprintf(stderr, "riftlinux-notices: boundary: tracing with device %d\n", held);
+			}
+			if (state_ == State::Waiting && t - started_at_ > kWaitS) {
+				cancel();
+				return "boundary-cancelled";
+			}
+			return nullptr;
+		}
+		if (trigger(controller_)) {
+			const vr::TrackedDevicePose_t &pose = poses[controller_];
+			rl::boundary::P hit;
+			if (pose.bPoseIsValid && pose.eTrackingResult == vr::TrackingResult_Running_OK &&
+			    floor_point(pose.mDeviceToAbsoluteTracking, hit)) {
+				cursor_ = hit;
+				have_cursor_ = true;
+				// Smoothed over about 0.1 s and taken every 10 cm: a pointed spot wobbles with the hand.
+				const float a = smooth_started_ ? 1.0f - std::exp(-static_cast<float>(t - smooth_at_) / 0.1f) : 1.0f;
+				smooth_ = smooth_started_ ? rl::boundary::P{smooth_.x + a * (hit.x - smooth_.x),
+				                                            smooth_.z + a * (hit.z - smooth_.z)}
+				                          : hit;
+				smooth_started_ = true;
+				smooth_at_ = t;
+				if (trace_.pts.empty() || rl::boundary::dist(trace_.pts.back(), smooth_) >= 0.10f) {
+					trace_.pts.push_back(smooth_);
+				}
+			} else {
+				have_cursor_ = false;
+			}
+			move_cursor();
+			if (t - floor_drawn_at_ >= 0.2 && trace_.pts.size() >= 2 && trace_.pts.size() != floor_drawn_points_) {
+				show_floor(t, nullptr);
+			}
+			if (t - started_at_ > kMaxS) {
+				cancel();
+				return "boundary-cancelled";
+			}
+			return nullptr;
+		}
+		// Let go: the room, or why not.
+		state_ = State::Idle;
+		setup_->HideWorkingSetPreview();
+		const rl::boundary::Result r = rl::boundary::from_trace(trace_.pts);
+		fprintf(stderr, "riftlinux-notices: boundary: %zu points traced: %s %s\n", trace_.pts.size(),
+		        r.ok ? "set" : "refused", r.why);
+		have_cursor_ = false;
+		move_cursor();
+		show_floor(t, &r);
+		floor_hide_at_ = t + (r.ok ? 4.0 : 6.0);
+		if (!r.ok) {
+			setup_->RevertWorkingCopy();
+			const std::string why = r.why;
+			return why == "crossing"         ? "boundary-crossing"
+			       : why == "origin-outside" ? "boundary-origin-outside"
+			                                 : "boundary-too-small";
+		}
+		commit(r, "drawn");
+		// A small play area (the room drawn off-centre around where the world was placed) is the games' rectangle,
+		// not the boundary: set all the same, said only in the log.
+		return "boundary-done";
+	}
+
+private:
+	enum class State
+	{
+		Idle,
+		Waiting,
+		Tracing,
+	};
+	//! Waiting for a trigger at most this long; a drawing at most kMaxS.
+	static constexpr double kWaitS = 60.0;
+	static constexpr double kMaxS = 300.0;
+
+	vr::IVRSystem *system_;
+	vr::IVRChaperoneSetup *setup_;
+	vr::IVROverlay *overlay_;
+	//! Tells the driver (its socket): the room saved for it to hand SteamVR (room-reload).
+	void (*tell_)(const char *) = nullptr;
+
+	//! ~/.config/riftlinux/room.json: the room drawn here, which the driver gives SteamVR as its room.
+	static std::string
+	room_path()
+	{
+		const char *xdg = getenv("XDG_CONFIG_HOME");
+		const char *home = getenv("HOME");
+		const std::string cfg = xdg != nullptr && xdg[0] != '\0' ? xdg : std::string(home != nullptr ? home : "") + "/.config";
+		return cfg + "/riftlinux/room.json";
+	}
+
+	//! The room saved for the driver (SteamVR's own format), or removed (nullptr); then the driver is told.
+	void
+	save_room(const rl::boundary::Result *r)
+	{
+		const std::string path = room_path();
+		if (r == nullptr) {
+			unlink(path.c_str());
+		} else {
+			std::string walls;
+			for (const rl::boundary::Wall &w : r->walls) {
+				walls += walls.empty() ? "[" : ",[";
+				for (int c = 0; c < 4; c++) {
+					char buf[96];
+					snprintf(buf, sizeof(buf), "%s[%.4f,%.4f,%.4f]", c == 0 ? "" : ",", static_cast<double>(w.v[c][0]),
+					         static_cast<double>(w.v[c][1]), static_cast<double>(w.v[c][2]));
+					walls += buf;
+				}
+				walls += "]";
+			}
+			char play[96];
+			snprintf(play, sizeof(play), "[%.3f,%.3f]", static_cast<double>(r->play_x), static_cast<double>(r->play_z));
+			const std::string json = std::string("{\"jsonid\":\"chaperone_info\",\"version\":5,\"universes\":[{") +
+			                         "\"collision_bounds\":[" + walls + "],\"play_area\":" + play +
+			                         ",\"seated\":{\"translation\":[0,0,0],\"yaw\":0},\"standing\":{\"translation\":"
+			                         "[0,0,0],\"yaw\":0},\"universeID\":\"2\"}]}\n";
+			const std::string dir = path.substr(0, path.rfind('/'));
+			mkdir(dir.c_str(), 0755);
+			const std::string tmp = path + ".tmp";
+			FILE *f = fopen(tmp.c_str(), "w");
+			if (f == nullptr || fputs(json.c_str(), f) < 0 || fclose(f) != 0 || rename(tmp.c_str(), path.c_str()) != 0) {
+				fprintf(stderr, "riftlinux-notices: boundary: could not save %s\n", path.c_str());
+				return;
+			}
+		}
+		if (tell_ != nullptr) {
+			tell_("room-reload");
+		}
+	}
+	State state_ = State::Idle;
+	bool released_ = false;
+	//! The line drawn on the floor (SteamVR's own preview of the working copy shows nothing on its own): an overlay
+	//! lying on the floor of the standing space, kFloorSpanM across, centred on the room.
+	static constexpr float kFloorSpanM = 8.0f;
+	static constexpr int kFloorPx = 512;
+	vr::VROverlayHandle_t floor_ = vr::k_ulOverlayHandleInvalid;
+	//! The ring where the controller points: a small overlay of its own, moved every frame (no new picture).
+	static constexpr float kCursorM = 0.3f;
+	vr::VROverlayHandle_t cursor_overlay_ = vr::k_ulOverlayHandleInvalid;
+	size_t floor_drawn_points_ = 0;
+	bool raw_ok_ = true;
+	double floor_drawn_at_ = 0.0;
+	double floor_hide_at_ = -1.0;
+	bool have_cursor_ = false;
+	rl::boundary::P cursor_;
+	//! The pointed spot smoothed for the line.
+	bool smooth_started_ = false;
+	double smooth_at_ = 0.0;
+	rl::boundary::P smooth_;
+	double started_at_ = 0.0;
+	double preview_at_ = 0.0;
+	vr::TrackedDeviceIndex_t controller_ = vr::k_unTrackedDeviceIndexInvalid;
+	rl::boundary::Trace trace_;
+
+	bool
+	trigger(vr::TrackedDeviceIndex_t i) const
+	{
+		vr::VRControllerState_t st{};
+		if (!system_->GetControllerState(i, &st, sizeof(st))) {
+			return false;
+		}
+		return (st.ulButtonPressed & vr::ButtonMaskFromId(vr::k_EButton_SteamVR_Trigger)) != 0 ||
+		       st.rAxis[1].x > 0.7f;
+	}
+
+	static std::vector<vr::HmdQuad_t>
+	quads(const std::vector<rl::boundary::Wall> &walls)
+	{
+		std::vector<vr::HmdQuad_t> q(walls.size());
+		for (size_t w = 0; w < walls.size(); w++) {
+			for (int c = 0; c < 4; c++) {
+				for (int k = 0; k < 3; k++) {
+					q[w].vCorners[c].v[k] = walls[w].v[c][k];
+				}
+			}
+		}
+		return q;
+	}
+
+	//! The line so far, closed back to its start, shown as SteamVR's boundary.
+	void
+	preview()
+	{
+		std::vector<vr::HmdQuad_t> q = quads(rl::boundary::walls_of(trace_.pts));
+		setup_->SetWorkingCollisionBoundsInfo(q.data(), static_cast<uint32_t>(q.size()));
+		setup_->SetWorkingPlayAreaSize(2.0f, 2.0f);
+		setup_->ShowWorkingSetPreview();
+	}
+
+	void
+	commit(const rl::boundary::Result &r, const char *what)
+	{
+		std::vector<vr::HmdQuad_t> q = quads(r.walls);
+		setup_->SetWorkingCollisionBoundsInfo(q.data(), static_cast<uint32_t>(q.size()));
+		setup_->SetWorkingPlayAreaSize(r.play_x, r.play_z);
+		const bool ok = setup_->CommitWorkingCopy(vr::EChaperoneConfigFile_Live);
+		// SteamVR keeps a driver's room as the driver's: saved for the driver, which hands it to SteamVR.
+		save_room(&r);
+		fprintf(stderr, "riftlinux-notices: boundary %s: %zu walls, play area %.2f x %.2f m%s\n", what, q.size(),
+		        static_cast<double>(r.play_x), static_cast<double>(r.play_z), ok ? "" : " (SteamVR did not take it)");
+	}
+
+	/*!
+	 * Where a controller points on the floor, as Guardian traces: its forward ray (-Z) down to the floor of the
+	 * standing space, within 8 m; nothing when it points level or up. Standing in one place, or seated, the whole
+	 * edge can be traced.
+	 */
+	static bool
+	floor_point(const vr::HmdMatrix34_t &pose, rl::boundary::P &out)
+	{
+		/*
+		 * Along the Touch's aim, as SteamVR's laser: the raw pose SteamVR gets is the grip turned back by the CV1
+		 * model's 20.6 degrees (ovrd_driver.cpp), the grip the tracked frame turned 60 degrees about x
+		 * (rift_radio.c), the aim the tracked frame itself: the aim is the raw pose turned 39.4 degrees down about
+		 * its x axis. The raw pose's own forward points that much above where the hand points.
+		 */
+		constexpr float kAimDownSin = 0.6347f, kAimDownCos = 0.7727f;
+		const float ox = pose.m[0][3], oy = pose.m[1][3], oz = pose.m[2][3];
+		const float dx = -(kAimDownSin * pose.m[0][1] + kAimDownCos * pose.m[0][2]);
+		const float dy = -(kAimDownSin * pose.m[1][1] + kAimDownCos * pose.m[1][2]);
+		const float dz = -(kAimDownSin * pose.m[2][1] + kAimDownCos * pose.m[2][2]);
+		if (dy > -0.1f || oy <= 0.0f) {
+			return false;
+		}
+		const float t = -oy / dy;
+		if (t > 8.0f) {
+			return false;
+		}
+		out = rl::boundary::P{ox + t * dx, oz + t * dz};
+		return true;
+	}
+
+	//! The ring where the controller points: moved there every frame, hidden while it points at no floor.
+	void
+	move_cursor()
+	{
+		if (overlay_ == nullptr) {
+			return;
+		}
+		if (cursor_overlay_ == vr::k_ulOverlayHandleInvalid) {
+			if (overlay_->CreateOverlay("riftlinux.boundary.cursor", "Rift CV1 boundary pointer", &cursor_overlay_) !=
+			    vr::VROverlayError_None) {
+				cursor_overlay_ = vr::k_ulOverlayHandleInvalid;
+				return;
+			}
+			overlay_->SetOverlayWidthInMeters(cursor_overlay_, kCursorM);
+			Image ring;
+			ring.w = ring.h = 64;
+			ring.px.assign(64 * 64 * 4, 0);
+			for (int y = 0; y < 64; y++) {
+				for (int x = 0; x < 64; x++) {
+					const float d = std::hypot(static_cast<float>(x) - 31.5f, static_cast<float>(y) - 31.5f);
+					if ((d <= 31.0f && d >= 24.0f) || d <= 4.0f) {
+						uint8_t *px = &ring.px[(static_cast<size_t>(y) * 64 + x) * 4];
+						px[0] = px[1] = px[2] = px[3] = 255;
+					}
+				}
+			}
+			set_overlay_image(overlay_, cursor_overlay_, ring, raw_ok_);
+		}
+		if (!have_cursor_) {
+			overlay_->HideOverlay(cursor_overlay_);
+			return;
+		}
+		const vr::HmdMatrix34_t at = {
+		    {{1.0f, 0.0f, 0.0f, cursor_.x}, {0.0f, 0.0f, 1.0f, 0.015f}, {0.0f, -1.0f, 0.0f, cursor_.z}}};
+		overlay_->SetOverlayTransformAbsolute(cursor_overlay_, vr::TrackingUniverseStanding, &at);
+		overlay_->ShowOverlay(cursor_overlay_);
+	}
+
+	//! The floor picture: the line so far (or @p result's room: green kept, red refused), where it started, where
+	//! the controller is, and the way back to the start.
+	void
+	show_floor(double t, const rl::boundary::Result *result)
+	{
+		if (overlay_ == nullptr) {
+			return;
+		}
+		if (floor_ == vr::k_ulOverlayHandleInvalid) {
+			if (overlay_->CreateOverlay("riftlinux.boundary", "Rift CV1 boundary", &floor_) != vr::VROverlayError_None) {
+				floor_ = vr::k_ulOverlayHandleInvalid;
+				fprintf(stderr, "riftlinux-notices: boundary: no floor overlay\n");
+				return;
+			}
+			overlay_->SetOverlayWidthInMeters(floor_, kFloorSpanM);
+			// Lying on the floor: the picture's top towards -Z (ahead), seen from above.
+			const vr::HmdMatrix34_t flat = {{{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.01f}, {0.0f, -1.0f, 0.0f, 0.0f}}};
+			overlay_->SetOverlayTransformAbsolute(floor_, vr::TrackingUniverseStanding, &flat);
+		}
+		floor_drawn_at_ = t;
+		floor_drawn_points_ = trace_.pts.size();
+		Image img;
+		img.w = img.h = kFloorPx;
+		img.px.assign(static_cast<size_t>(kFloorPx) * kFloorPx * 4, 0);
+		const uint8_t cyan[4] = {40, 200, 255, 255}, dim[4] = {40, 200, 255, 140}, green[4] = {80, 220, 110, 255},
+		              red[4] = {235, 80, 70, 255};
+		const std::vector<rl::boundary::P> &pts = result != nullptr && !result->poly.empty() ? result->poly : trace_.pts;
+		const uint8_t *line = result == nullptr ? cyan : result->ok ? green : red;
+		for (size_t i = 1; i < pts.size(); i++) {
+			floor_line(img, pts[i - 1], pts[i], line, 2.0f, false);
+		}
+		if (pts.size() >= 2) {
+			// Back to the start: dashed while drawing, solid once closed.
+			floor_line(img, pts.back(), pts.front(), result == nullptr ? dim : line, 2.0f, result == nullptr);
+		}
+		if (!pts.empty()) {
+			floor_disc(img, pts.front(), 5.0f, 0.0f, green);
+		}
+		if (set_overlay_image(overlay_, floor_, img, raw_ok_)) {
+			overlay_->ShowOverlay(floor_);
+		}
+	}
+
+	static void
+	floor_px(const rl::boundary::P &p, float &x, float &y)
+	{
+		x = (p.x / kFloorSpanM + 0.5f) * kFloorPx;
+		y = (p.z / kFloorSpanM + 0.5f) * kFloorPx;
+	}
+
+	static void
+	floor_dot(Image &img, int x, int y, const uint8_t c[4])
+	{
+		if (x < 0 || y < 0 || x >= img.w || y >= img.h) {
+			return;
+		}
+		uint8_t *d = &img.px[(static_cast<size_t>(y) * img.w + x) * 4];
+		d[0] = c[0];
+		d[1] = c[1];
+		d[2] = c[2];
+		d[3] = c[3];
+	}
+
+	//! A disc of radius @p r pixels, hollow inside @p inner.
+	static void
+	floor_disc(Image &img, const rl::boundary::P &p, float r, float inner, const uint8_t c[4])
+	{
+		float cx, cy;
+		floor_px(p, cx, cy);
+		for (int y = static_cast<int>(cy - r); y <= static_cast<int>(cy + r); y++) {
+			for (int x = static_cast<int>(cx - r); x <= static_cast<int>(cx + r); x++) {
+				const float d = std::hypot(static_cast<float>(x) - cx, static_cast<float>(y) - cy);
+				if (d <= r && d >= inner) {
+					floor_dot(img, x, y, c);
+				}
+			}
+		}
+	}
+
+	static void
+	floor_line(Image &img, const rl::boundary::P &a, const rl::boundary::P &b, const uint8_t c[4], float half, bool dashed)
+	{
+		float x0, y0, x1, y1;
+		floor_px(a, x0, y0);
+		floor_px(b, x1, y1);
+		const float len = std::hypot(x1 - x0, y1 - y0);
+		const int steps = std::max(1, static_cast<int>(len));
+		for (int i = 0; i <= steps; i++) {
+			if (dashed && (i / 12) % 2 == 1) {
+				continue;
+			}
+			const float f = static_cast<float>(i) / static_cast<float>(steps);
+			const float x = x0 + f * (x1 - x0);
+			const float y = y0 + f * (y1 - y0);
+			for (int dy = -static_cast<int>(half); dy <= static_cast<int>(half); dy++) {
+				for (int dx = -static_cast<int>(half); dx <= static_cast<int>(half); dx++) {
+					floor_dot(img, static_cast<int>(x) + dx, static_cast<int>(y) + dy, c);
+				}
+			}
+		}
+	}
+
+	void
+	cancel()
+	{
+		state_ = State::Idle;
+		if (floor_ != vr::k_ulOverlayHandleInvalid) {
+			overlay_->HideOverlay(floor_);
+		}
+		have_cursor_ = false;
+		move_cursor();
+		setup_->HideWorkingSetPreview();
+		setup_->RevertWorkingCopy();
+		fprintf(stderr, "riftlinux-notices: boundary: drawing given up\n");
+	}
+};
+
 class Perf
 {
 public:
@@ -1669,6 +2176,10 @@ main(int argc, char **argv)
 	    static_cast<vr::IVRCompositor *>(core->GetGenericInterface(vr::IVRCompositor_Version, &err)),
 	    static_cast<vr::IVRSettings *>(core->GetGenericInterface(vr::IVRSettings_Version, &err)), applications);
 	auto *chaperone = static_cast<vr::IVRChaperone *>(core->GetGenericInterface(vr::IVRChaperone_Version, &err));
+	BoundarySetup boundary(system,
+	                       static_cast<vr::IVRChaperoneSetup *>(
+	                           core->GetGenericInterface(vr::IVRChaperoneSetup_Version, &err)),
+	                       overlay);
 	[[maybe_unused]] Perf perf(static_cast<vr::IVRCompositor *>(core->GetGenericInterface(vr::IVRCompositor_Version, &err)));
 	ShortcutLaunch shortcut_launch(applications);
 	ShortcutEntries shortcut_entries(applications);
@@ -1681,6 +2192,7 @@ main(int argc, char **argv)
 			fprintf(stderr, "riftlinux-notices: could not tell the driver \"%s\"\n", line);
 		}
 	};
+	boundary.set_tell(tell_driver);
 	vr::VROverlayHandle_t handle = vr::k_ulOverlayHandleInvalid;
 	if (overlay == nullptr || system == nullptr ||
 	    overlay->CreateOverlay("riftlinux.notices", "Rift CV1 notices", &handle) != vr::VROverlayError_None) {
@@ -1808,7 +2320,7 @@ main(int argc, char **argv)
 	while (true) {
 		// New notices from the driver.
 		struct pollfd pfd = {STDIN_FILENO, POLLIN, 0};
-		if (input_open && poll(&pfd, 1, 30) > 0) {
+		if (input_open && poll(&pfd, 1, boundary.drawing() ? 5 : 30) > 0) {
 			char buf[512];
 			const ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
 			if (n <= 0) {
@@ -1942,6 +2454,11 @@ main(int argc, char **argv)
 		}
 
 		const double t = now_s();
+		// Drawing the boundary: the trace, and the notice when it ends.
+		if (const char *n = boundary.tick(t)) {
+			queue.push_back(n);
+		}
+		info.boundary_drawing = boundary.drawing();
 		// The IPD notice: drawn as the distance changes (at most 20 times a second), faded out after the last change.
 		if (ipd_changed && have_pieces && ipd_handle != vr::k_ulOverlayHandleInvalid && t - ipd_drawn_at >= 0.05) {
 			ipd_changed = false;
@@ -2150,6 +2667,21 @@ main(int argc, char **argv)
 					// The runtime's own panel's only (hidden here).
 					case Ctl::SwitchApp:
 					case Ctl::CloseApp: break;
+					case Ctl::BdDraw:
+					case Ctl::BdStationary:
+					case Ctl::BdClear:
+						if (!boundary.drawing()) {
+							if (kRows[hit.row].ctl == Ctl::BdDraw) {
+								tell_driver("dashboard-close");
+							}
+							const char *n = kRows[hit.row].ctl == Ctl::BdDraw         ? boundary.start_draw(t)
+							                : kRows[hit.row].ctl == Ctl::BdStationary ? boundary.stationary()
+							                                                          : boundary.clear();
+							if (n != nullptr) {
+								queue.push_back(n);
+							}
+						}
+						break;
 					}
 				};
 				switch (event.eventType) {
@@ -2454,7 +2986,8 @@ main(int argc, char **argv)
 		// least a few seconds; it fades as soon as that ends, or when the next notice (it is done) comes.
 		if (shown_at >= 0.0 && showing_lasting) {
 			const double age = t - shown_at;
-			if (age >= 3.0 && (!info.sensors_measuring || !queue.empty())) {
+			const bool lasts = showing_name == "boundary-draw" ? boundary.drawing() : info.sensors_measuring;
+			if (age >= 3.0 && (!lasts || !queue.empty())) {
 				showing_lasting = false;
 				show_s = age + kFadeS;
 			} else {
@@ -2498,7 +3031,8 @@ main(int argc, char **argv)
 				overlay->ShowOverlay(handle);
 				shown_at = t;
 				showing_name = name;
-				showing_lasting = name == "calibration-start" || name.rfind("sensor-moved-", 0) == 0;
+				showing_lasting = name == "calibration-start" || name.rfind("sensor-moved-", 0) == 0 ||
+				                  name == "boundary-draw";
 				fprintf(stderr, "riftlinux-notices: showing %s%s\n", path.c_str(),
 				        showing_lasting ? " (while it lasts)" : "");
 			}

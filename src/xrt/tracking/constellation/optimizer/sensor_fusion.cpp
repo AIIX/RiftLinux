@@ -17,9 +17,6 @@
 #include "internal_math.hpp"
 #include "sensor_fusion.hpp"
 
-#ifdef XRT_FEATURE_RERUN
-#include "sensor_fusion_rerun.hpp"
-#endif
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
@@ -41,7 +38,6 @@
 namespace {
 
 DEBUG_GET_ONCE_LOG_OPTION(sensor_fusion_log, "T_CONSTELLATION_SENSOR_FUSION_LOG", U_LOGGING_WARN)
-DEBUG_GET_ONCE_BOOL_OPTION(sensor_fusion_enable_rerun, "T_CONSTELLATION_SENSOR_FUSION_RERUN_ENABLE", false)
 /*!
  * How many sigmas past the expected spread a camera sample's residual may go before the fusion trusts it less, see
  * kCameraHuberDeltaSigmas. At 3 a window 10 cm off its device's solves (20 px) kept under a tenth of their pull and
@@ -58,6 +54,15 @@ DEBUG_GET_ONCE_FLOAT_OPTION(sensor_fusion_camera_huber, "T_CONSTELLATION_SENSOR_
  */
 DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_exposure_wait_ms, "T_CONSTELLATION_SENSOR_FUSION_EXPOSURE_WAIT_MS", 12)
 /*
+ * A camera that has finished an exposure without finding the device ends the wait for it at once (pushCameraAbsent):
+ * the exposure is solved from the cameras that did see it instead of after the wait, or in a replay after the next
+ * frame. On recorded sessions the controllers came closer to the Oculus runtime (the left one at night 13.1 -> 12.3 mm
+ * at the 90th percentile, by day 3.12 -> 2.99 mm at the median); the headset was unchanged. Off for now: starting up
+ * with several threads, a controller solved from one camera's view at once was carried off by its IMU when it was then
+ * lost (30 cm within 50 ms) in some starts.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(sensor_fusion_absent_notice, "T_CONSTELLATION_SENSOR_FUSION_ABSENT_NOTICE", false)
+/*
  * How long a solve's correction takes to blend into the pose applications get, the time constant in milliseconds, and
  * the size past which it is jumped to instead. Every solve moves the fused position by a millimetre or few against
  * where the IMU had carried it, and handed straight out that is a step at the sensors' rate: the left Touch held still
@@ -68,9 +73,51 @@ DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_exposure_wait_ms, "T_CONSTELLATION_SENSO
  * LEDs is centimetres off in depth, and as a sensor's view came back, that was a few jumps of 3-6 cm a minute. The
  * Oculus runtime slides even its recalibrations (7 cm over a quarter of a second in a recorded session); a headset
  * seen again after it was held still jumps, as there (see getTrackedPose).
+ *
+ * 30 rather than 60: against the Oculus runtime's own poses of two recorded sessions every controller is closer
+ * (left 90th percentile 13.8 -> 13.1 mm at night, right 11.0 -> 10.4 by day) at the same resting shake, and a
+ * controller off by 9 cm is brought back in one step, as the Oculus runtime does, where 60 slid it on to 11 cm off for
+ * 120 ms.
  */
-DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_blend_ms, "T_CONSTELLATION_SENSOR_FUSION_BLEND_MS", 60)
+DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_blend_ms, "T_CONSTELLATION_SENSOR_FUSION_BLEND_MS", 30)
 DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_blend_snap_mm, "T_CONSTELLATION_SENSOR_FUSION_BLEND_SNAP_MM", 100)
+/*
+ * The headset's own blend time constant (-1: BLEND_MS). The headset does not take the controllers' 30: against the
+ * Oculus runtime's poses its shake at rest by day came down from 0.98 to 0.93 mm at 60, and its position at night from
+ * 0.71 to 0.68 mm at the median, with no jump in either session.
+ */
+DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_head_blend_ms, "T_CONSTELLATION_SENSOR_FUSION_HEAD_BLEND_MS", 60)
+/*
+ * How many solver iterations a window solve of the headset gets (0: as a controller's, kWindowSolveIterations). The
+ * window starts from good seeds, and stopping it earlier keeps it from following the few hundredths of a pixel each
+ * LED's centre is off as the head turns: by day the headset's rotation came 0.56 -> 0.52 degrees closer to the Oculus
+ * runtime's at the 90th percentile and its shake at rest 0.98 -> 0.96 mm. 3 went too far (position 90th percentile
+ * 2.25 -> 2.59 mm); 3 for the controllers too cost the left one 0.7 mm at the median at night.
+ */
+DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_head_iterations, "T_CONSTELLATION_SENSOR_FUSION_HEAD_ITERATIONS", 5)
+/*
+ * A fusion the tracker starts over (its solves kept disagreeing with it) begins from the calibration's IMU biases, not
+ * the ones of the window it drops: that window is what was wrong, and whatever accelerometer bias and scale it had
+ * made up went on into every window after it. In a replay of a recorded session the right controller started over
+ * with 0.44 m/s2 of made-up bias and its scale 5 % off on one axis, and its rotation stayed 1.2 degrees off the
+ * Oculus runtime's at the median for the rest of the session (0.7 otherwise); under load the left one sat 3-8 degrees
+ * off its own solves for a minute, below the 15 degrees that would have started it over again. false: as before.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(sensor_fusion_reset_biases, "T_CONSTELLATION_SENSOR_FUSION_RESET_BIASES", true)
+/*
+ * A device whose IMU says it lay still over an interval (turning slower than ZUPT_RATE rad/s, the accelerometer within
+ * ZUPT_ACCEL m/s2 of gravity) is held to zero velocity at its end, ZUPT_SIGMA m/s (ZUPT_HEAD_SIGMA for the headset):
+ * the camera solves alone leave a device at rest wandering by their per-LED errors. On recorded sessions the headset's
+ * shake at rest at night 0.96 -> 0.93 mm and the left controller's 90th percentile 6.11 -> 4.78 mm, closer to the
+ * Oculus runtime; by day the headset's position 0.01 mm further at the median. Devices: 1 headset, 2 controllers, 3
+ * both; sigma 0: off. The headset only: on the controllers it left the left one more than 10 cm off for longer in
+ * first starts (2.7 -> 3.8 % of the time).
+ */
+DEBUG_GET_ONCE_FLOAT_OPTION(sensor_fusion_zupt_sigma, "T_CONSTELLATION_SENSOR_FUSION_ZUPT_SIGMA", 0.02f)
+DEBUG_GET_ONCE_FLOAT_OPTION(sensor_fusion_zupt_rate, "T_CONSTELLATION_SENSOR_FUSION_ZUPT_RATE", 0.1f)
+DEBUG_GET_ONCE_FLOAT_OPTION(sensor_fusion_zupt_accel, "T_CONSTELLATION_SENSOR_FUSION_ZUPT_ACCEL", 0.6f)
+DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_zupt_devices, "T_CONSTELLATION_SENSOR_FUSION_ZUPT_DEVICES", 1)
+DEBUG_GET_ONCE_FLOAT_OPTION(sensor_fusion_zupt_head_sigma, "T_CONSTELLATION_SENSOR_FUSION_ZUPT_HEAD_SIGMA", 0.02f)
 /*
  * How long the pose applications get for a device worn on the head is carried on from the last solve before it is
  * held, in milliseconds. Unseen by every sensor, the IMU alone carried the position off by tens of centimetres within
@@ -92,9 +139,14 @@ DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_neck_back_mm, "T_CONSTELLATION_SENSOR_FU
  * Which devices start their window over when seen again after a gap their IMU samples do not bridge, see
  * processCameraSampleLocked: 0 none, 1 the one worn on the head, 2 every device.
  */
-DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_gap_restart, "T_CONSTELLATION_SENSOR_FUSION_GAP_RESTART", 1)
+DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_gap_restart, "T_CONSTELLATION_SENSOR_FUSION_GAP_RESTART", 2)
 //! A controller seen again after longer than this starts its window over, see processCameraSampleLocked. 0: never.
 DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_touch_gap_ms, "T_CONSTELLATION_SENSOR_FUSION_TOUCH_GAP_MS", 0)
+/*!
+ * A controller seen again after a gap > 500 ms whose IMU samples still bridge (<= 512 samples) starts its window over
+ * only if the IMU-carried position disagrees with the new camera solve by more than this many millimetres (0: off).
+ */
+DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_touch_gap_disagree_mm, "T_CONSTELLATION_SENSOR_FUSION_TOUCH_GAP_DISAGREE_MM", 450)
 /*
  * Whose queries at the latest solve's own time, or before an IMU sample has come in after it, get that solve as it is
  * (see getTrackedPose): 0 nobody's (the relation history, as before), 1 applications', 2 the tracker's too.
@@ -122,9 +174,56 @@ DEBUG_GET_ONCE_FLOAT_OPTION(sensor_fusion_head_accel_noise, "T_CONSTELLATION_SEN
 // at the median on the right. 3 kept more >10 cm; 10 shook more.
 DEBUG_GET_ONCE_FLOAT_OPTION(sensor_fusion_touch_accel_noise, "T_CONSTELLATION_SENSOR_FUSION_TOUCH_ACCEL_NOISE", 5.0f)
 /*!
+ * Where a non-headset (Touch) device's unmarginalized IMU bias anchor is centred when no marginalization prior covers
+ * the oldest keyframe: 0 the window's latest solved bias (legacy), 1 the calibration bias.
+ */
+DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_bias_anchor, "T_CONSTELLATION_SENSOR_FUSION_BIAS_ANCHOR", 1)
+/*!
+ * Reset a non-headset (Touch) device's latest IMU biases back to calibration when a long unseen gap
+ * (> kMaxTimeBetweenKeyframesSeconds) resets the window, or when a shorter gap drops the window while any bias/scale
+ * sits near its clamp.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(sensor_fusion_reset_stale_biases,
+                           "T_CONSTELLATION_SENSOR_FUSION_RESET_STALE_BIASES",
+                           true)
+/*!
+ * Huber delta (in chi-squared standard deviations, 0: off) applied to a non-headset (Touch) multi-camera observation
+ * whose ray-intersection epipolar miss exceeds T_CONSTELLATION_SENSOR_FUSION_TOUCH_EPIPOLAR_DEADZONE_PX. Caps
+ * inter-camera rig torque on small constellations without weakening well-calibrated or single-camera observations.
+ */
+DEBUG_GET_ONCE_FLOAT_OPTION(sensor_fusion_touch_epipolar_huber,
+                            "T_CONSTELLATION_SENSOR_FUSION_TOUCH_EPIPOLAR_HUBER",
+                            3.0f)
+/*!
+ * Optional quadratic epipolar sigma scale for non-headset (Touch) observations (0: off, superseded by
+ * TOUCH_EPIPOLAR_HUBER above).
+ */
+DEBUG_GET_ONCE_FLOAT_OPTION(sensor_fusion_touch_epipolar_sigma,
+                            "T_CONSTELLATION_SENSOR_FUSION_TOUCH_EPIPOLAR_SIGMA",
+                            0.0f)
+//! Epipolar ray-miss noise floor in pixels below which normal stereo centroid noise is untouched.
+DEBUG_GET_ONCE_FLOAT_OPTION(sensor_fusion_touch_epipolar_deadzone_px,
+                            "T_CONSTELLATION_SENSOR_FUSION_TOUCH_EPIPOLAR_DEADZONE_PX",
+                            2.0f)
+/*!
  * A camera pose from this many LEDs or fewer weighs as if each LED's blob were this many times less sure (0: as any
  * other). Test switch: a pose from 3-5 LEDs jitters 4 cm and more in depth from one to the next.
  */
+/*
+ * How an observation's weight is spread over its LEDs, the observation as a whole weighing as before: bit 1 by how
+ * squarely the LED faces the sensor (seen edge-on its blob is smaller and dimmer, and its centre is off where the LED
+ * is: the per-LED error that makes a still device wander), bit 2 by the blob's pixel count against the observation's
+ * median; plus 4: the headset only, 8: the controllers only. 0: every LED the same, as before.
+ *
+ * Against the Oculus runtime's poses, by both on every device: the headset's position by day 2.25 -> 1.96 mm at the
+ * 90th percentile and its shake at rest 0.98 -> 0.93 mm; the left controller's rotation better, the right one up to
+ * 0.2 mm worse, so the controllers keep the same weight for every LED. 7, the headset by both, with its iterations and
+ * blend above: by day 0.90 -> 0.82 mm at the median, 2.25 -> 1.92 mm at the 90th percentile, shake 0.98 -> 0.92 mm;
+ * at night 0.71 -> 0.69 mm; the controllers untouched.
+ */
+DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_led_weight, "T_CONSTELLATION_SENSOR_FUSION_LED_WEIGHT", 7)
+//! An LED seen more edge-on than this (cosine of the angle to the sensor) weighs as one seen at it.
+constexpr float kLedWeightMinFacing = 0.25f;
 DEBUG_GET_ONCE_NUM_OPTION(sensor_fusion_few_led_count, "T_CONSTELLATION_SENSOR_FUSION_FEW_LED_COUNT", 5)
 DEBUG_GET_ONCE_FLOAT_OPTION(sensor_fusion_few_led_sigma_scale, "T_CONSTELLATION_SENSOR_FUSION_FEW_LED_SIGMA_SCALE", 0.0f)
 /*
@@ -136,9 +235,6 @@ DEBUG_GET_ONCE_FLOAT_OPTION(sensor_fusion_few_led_sigma_scale, "T_CONSTELLATION_
 DEBUG_GET_ONCE_BOOL_OPTION(sensor_fusion_fixed_imu_extrinsics,
                            "T_CONSTELLATION_SENSOR_FUSION_FIXED_IMU_EXTRINSICS",
                            true)
-#ifdef XRT_FEATURE_RERUN
-DEBUG_GET_ONCE_BOOL_OPTION(sensor_fusion_rerun_spawn, "T_CONSTELLATION_SENSOR_FUSION_RERUN_SPAWN", true)
-#endif // XRT_FEATURE_RERUN
 
 #define SF_TRACE(sensor_fusion, ...) U_LOG_IFL_T(sensor_fusion->log_level, __VA_ARGS__)
 #define SF_DEBUG(sensor_fusion, ...) U_LOG_IFL_D(sensor_fusion->log_level, __VA_ARGS__)
@@ -174,8 +270,18 @@ constructObservation(SensorFusion *fusion,
 	    .Tcv_cam_device_seed = device.found_pose->Tcv_cam_device,
 	    .points2d = {},
 	    .points3d = {},
+	    .sigma_scale = {},
 	    .num_points = 0,
 	};
+
+	int weight_mode = static_cast<int>(debug_get_num_option_sensor_fusion_led_weight());
+	// 4: the headset only, 8: the controllers only.
+	if (((weight_mode & 4) != 0 && !fusion->head) || ((weight_mode & 8) != 0 && fusion->head)) {
+		weight_mode = 0;
+	}
+	weight_mode &= 3;
+	std::array<float, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> facing{};
+	std::array<float, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> area{};
 
 	for (uint32_t bi = 0; bi < sample.blob_count; bi++) {
 		const auto &blob = sample.blobs[bi];
@@ -188,14 +294,54 @@ constructObservation(SensorFusion *fusion,
 				continue;
 			}
 
+			const uint32_t n = out_observation.num_points;
 			if (kOptimizeUndistortedPoints) {
-				out_observation.points2d[out_observation.num_points] = blob.center_undistorted;
+				out_observation.points2d[n] = blob.center_undistorted;
 			} else {
-				out_observation.points2d[out_observation.num_points] = blob.center_distorted;
+				out_observation.points2d[n] = blob.center_distorted;
 			}
 
-			out_observation.points3d[out_observation.num_points] = led_model->leds[led_idx].position;
+			const auto &led = led_model->leds[led_idx];
+			out_observation.points3d[n] = led.position;
+			out_observation.sigma_scale[n] = 1.0f;
+
+			if (weight_mode != 0) {
+				// How squarely the LED faces the sensor, from the solve's pose of the device.
+				xrt_vec3 p_cam;
+				xrt_vec3 n_cam;
+				math_pose_transform_point(&out_observation.Tcv_cam_device_seed, &led.position, &p_cam);
+				math_quat_rotate_vec3(&out_observation.Tcv_cam_device_seed.orientation, &led.normal, &n_cam);
+				const float dist = m_vec3_len(p_cam);
+				facing[n] = dist > 0.0f ? -m_vec3_dot(p_cam, n_cam) / dist : 1.0f;
+				area[n] = std::max(1.0f, blob.size.x * blob.size.y);
+			}
 			out_observation.num_points += 1;
+		}
+	}
+
+	if (weight_mode != 0 && out_observation.num_points > 0) {
+		const uint32_t count = out_observation.num_points;
+
+		std::array<float, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> sorted = area;
+		std::nth_element(sorted.begin(), sorted.begin() + count / 2, sorted.begin() + count);
+		const float median_area = sorted[count / 2];
+
+		// Information weight per point, then normalised so the observation as a whole weighs as before.
+		std::array<float, XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE> w{};
+		float sum = 0.0f;
+		for (uint32_t i = 0; i < count; i++) {
+			w[i] = 1.0f;
+			if ((weight_mode & 1) != 0) {
+				w[i] *= std::max(facing[i], kLedWeightMinFacing);
+			}
+			if ((weight_mode & 2) != 0) {
+				w[i] *= std::clamp(area[i] / median_area, 0.4f, 2.0f);
+			}
+			sum += w[i];
+		}
+		const float mean = sum / static_cast<float>(count);
+		for (uint32_t i = 0; i < count; i++) {
+			out_observation.sigma_scale[i] *= std::sqrt(mean / w[i]);
 		}
 	}
 
@@ -265,6 +411,9 @@ constexpr bool kExitOnRmsFloor = false;
  *       `max_num_iterations`; too high and it stops while the fit is still visibly wrong.
  */
 constexpr double kTargetResidualRmsSigma = 0.5;
+
+//! Most solver iterations a window solve gets, see T_CONSTELLATION_SENSOR_FUSION_HEAD_ITERATIONS for the headset.
+constexpr int kWindowSolveIterations = 15;
 
 enum class ImuCollectResult
 {
@@ -463,11 +612,35 @@ imuBridges(Device &device, timepoint_ns start_time_ns, timepoint_ns end_time_ns)
 	return true;
 }
 
+/*!
+ * A keyframe's velocity held at zero, the device's own IMU having said it lay still over the interval
+ * that ends there. A measurement, as a camera sample is one, not a delay.
+ */
+struct ZeroVelocityCostFunctor
+{
+	double sigma_m_s;
+
+	template <typename T>
+	bool
+	operator()(const T *const keyframe_parameters, T *residuals) const
+	{
+		const PoseWithVelocity<T> state{
+		    Map<const Vector<T, PoseWithVelocity<T>::kNumParameters>>(keyframe_parameters)};
+		Map<Vector3<T>> residual(residuals);
+		residual = state.velocity / T(this->sigma_m_s);
+		return true;
+	}
+};
+
+typedef ceres::AutoDiffCostFunction<ZeroVelocityCostFunctor, 3, PoseWithVelocity<double>::kNumParameters>
+    ZeroVelocityCostFunction;
+
 struct StaticCameraObservationCostFunctor
 {
 	camera_model params;
 	DeviceObservation observation;
 	Eigen::Transform<float, 3, Eigen::Isometry> Tcv_cam_world;
+	double epipolar_sigma_px{0.0};
 
 	template <typename T>
 	bool
@@ -487,10 +660,12 @@ struct StaticCameraObservationCostFunctor
 		    Quaternion<T>(predicted_T_camera_imu.rotation()) * predicted_imu_extrinsics.Q_imu_model;
 
 		const double few_scale = debug_get_float_option_sensor_fusion_few_led_sigma_scale();
-		const double sigma_px =
+		const double base_sigma_px =
 		    few_scale > 0.0 && observation.num_points <= (size_t)debug_get_num_option_sensor_fusion_few_led_count()
 		        ? kBlobPositionSigmaPixels * few_scale
 		        : kBlobPositionSigmaPixels;
+		const double sigma_px =
+		    this->epipolar_sigma_px > 0.0 ? std::hypot(base_sigma_px, this->epipolar_sigma_px) : base_sigma_px;
 		for (size_t i = 0; i < observation.num_points; i++) {
 			const auto blob_position_2d = map_vec2(this->observation.points2d[i]).cast<T>();
 			const auto T_model_led = map_vec3(this->observation.points3d[i]).cast<T>();
@@ -503,7 +678,7 @@ struct StaticCameraObservationCostFunctor
 			                      T_model_led,                          //
 			                      residual);                            //
 
-			residual /= T(sigma_px);
+			residual /= T(sigma_px * static_cast<double>(this->observation.sigma_scale[i]));
 		}
 
 		return true;
@@ -1221,9 +1396,11 @@ blendNowNs()
 
 //! What is left at @p now_ns of a blend offset set at @p set_ns.
 static xrt_vec3
-decayedBlendOffset(const xrt_vec3 &offset, timepoint_ns set_ns, timepoint_ns now_ns)
+decayedBlendOffset(const xrt_vec3 &offset, timepoint_ns set_ns, timepoint_ns now_ns, bool head)
 {
-	const double tau_ns = static_cast<double>(debug_get_num_option_sensor_fusion_blend_ms()) * U_TIME_1MS_IN_NS;
+	const int64_t head_ms = debug_get_num_option_sensor_fusion_head_blend_ms();
+	const int64_t ms = head && head_ms >= 0 ? head_ms : debug_get_num_option_sensor_fusion_blend_ms();
+	const double tau_ns = static_cast<double>(ms) * U_TIME_1MS_IN_NS;
 	if (tau_ns <= 0.0 || set_ns == 0) {
 		return xrt_vec3{0.0f, 0.0f, 0.0f};
 	}
@@ -1250,7 +1427,7 @@ thread_runner(void *ptr)
 
 	os_thread_helper_lock(&fusion->thread);
 	while (os_thread_helper_is_running_locked(&fusion->thread)) {
-		if (fusion->sample_queue.empty()) {
+		if (fusion->sample_queue.empty() && !fusion->absent_wake_pending) {
 			if (exposure_deadline_ns != 0 && !fusion->deterministic) {
 				// The condition variable runs on the realtime clock.
 				const timepoint_ns left_ns = MAX(exposure_deadline_ns - os_monotonic_get_ns(), 0);
@@ -1279,6 +1456,7 @@ thread_runner(void *ptr)
 		// Swap while we have it locked
 		std::swap(pending, fusion->sample_queue);
 		fusion->busy = true;
+		fusion->absent_wake_pending = false;
 
 		/*
 		 * Camera samples are the only thing a solve is worth running for. A pass with none of them was woken
@@ -1494,6 +1672,7 @@ struct SensorFusionProblem
 	 * owned by it, so they have to outlive it.
 	 */
 	std::map<int, ceres::HuberLoss> camera_losses;
+	std::map<int, ceres::HuberLoss> epipolar_losses;
 
 	ceres::Problem problem;
 
@@ -1732,6 +1911,21 @@ struct SensorFusionProblem
 		    std::sqrt(dof + (debug_get_float_option_sensor_fusion_camera_huber() * std::sqrt(2.0 * dof)));
 
 		return this->camera_losses.try_emplace(num_residuals, threshold).first->second;
+	}
+
+	ceres::LossFunction &
+	epipolarLossForResidualCount(int num_residuals)
+	{
+		const auto it = this->epipolar_losses.find(num_residuals);
+		if (it != this->epipolar_losses.end()) {
+			return it->second;
+		}
+
+		const double dof = static_cast<double>(num_residuals);
+		const double threshold =
+		    std::sqrt(dof + (debug_get_float_option_sensor_fusion_touch_epipolar_huber() * std::sqrt(2.0 * dof)));
+
+		return this->epipolar_losses.try_emplace(num_residuals, threshold).first->second;
 	}
 
 	/*!
@@ -2023,6 +2217,83 @@ struct SensorFusionProblem
 		for (uint32_t keyframe_age = 0; keyframe_age < fusion.num_keyframes; keyframe_age++) {
 			const auto &keyframe = fusion.keyframeLocked(keyframe_age);
 
+			/*
+			 * When multiple cameras see a small constellation (Touch) on the same exposure, any
+			 * transverse/epipolar rig calibration mismatch between their viewing rays cannot be absorbed
+			 * by translation alone. Without accounting for that irreducible epipolar spread, tight 0.16 px
+			 * LED residuals on opposite sides of the ring create a large torque that twists the fused
+			 * orientation away from all cameras and drives accelerometer bias to its clamp.
+			 */
+			std::array<double, XRT_TRACKING_MAX_CAMS> epipolar_sigma_px{};
+			std::array<bool, XRT_TRACKING_MAX_CAMS> epipolar_use_huber{};
+			const double epipolar_scale =
+			    !fusion.head ? debug_get_float_option_sensor_fusion_touch_epipolar_sigma() : 0.0;
+			const double epipolar_huber =
+			    !fusion.head ? debug_get_float_option_sensor_fusion_touch_epipolar_huber() : 0.0;
+			if ((epipolar_scale > 0.0 || epipolar_huber > 0.0) && keyframe.num_observations >= 2 &&
+			    (keyframe_mask & (1u << keyframe_age)) != 0) {
+				std::array<Vector3d, XRT_TRACKING_MAX_CAMS> cam_pos{};
+				std::array<Vector3d, XRT_TRACKING_MAX_CAMS> ray_dir{};
+				std::array<double, XRT_TRACKING_MAX_CAMS> ray_dist{};
+				Eigen::Matrix3d A = Eigen::Matrix3d::Zero();
+				Vector3d b = Vector3d::Zero();
+				uint32_t valid_rays = 0;
+
+				for (uint32_t obs_i = 0; obs_i < keyframe.num_observations; obs_i++) {
+					const auto &obs = keyframe.observations[obs_i];
+					xrt_vec3 p_world_f;
+					math_pose_transform_point(&obs.Tcv_world_cam, &obs.Tcv_cam_device_seed.position,
+					                          &p_world_f);
+					const Vector3d c_i = map_vec3(obs.Tcv_world_cam.position).cast<double>();
+					const Vector3d d_i = map_vec3(p_world_f).cast<double>() - c_i;
+					const double dist = d_i.norm();
+					if (dist < 0.05) {
+						continue;
+					}
+					const Vector3d u_i = d_i / dist;
+					const Eigen::Matrix3d P = Eigen::Matrix3d::Identity() - (u_i * u_i.transpose());
+					cam_pos[obs_i] = c_i;
+					ray_dir[obs_i] = u_i;
+					ray_dist[obs_i] = dist;
+					A += P;
+					b += P * c_i;
+					valid_rays++;
+				}
+
+				if (valid_rays >= 2) {
+					Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(A);
+					if (eig.info() == Eigen::Success && eig.eigenvalues().minCoeff() > 1e-3) {
+						const Vector3d p_star = A.ldlt().solve(b);
+						const double deadzone_px =
+						    debug_get_float_option_sensor_fusion_touch_epipolar_deadzone_px();
+						for (uint32_t obs_i = 0; obs_i < keyframe.num_observations; obs_i++) {
+							if (ray_dist[obs_i] < 0.05) {
+								continue;
+							}
+							const auto &obs = keyframe.observations[obs_i];
+							const auto &cam = fusion.cameras[keyframe.mosaic_idx][obs.camera_idx];
+							const t_camera_model_params &dist_model =
+							    kOptimizeUndistortedPoints ? cam.params.calib_pinhole
+							                               : cam.params.calib_true;
+							const double f_px = 0.5 * (dist_model.fx + dist_model.fy);
+							const Vector3d delta = p_star - cam_pos[obs_i];
+							const Vector3d perp = delta - (delta.dot(ray_dir[obs_i]) * ray_dir[obs_i]);
+							const double raw_epipolar_px =
+							    (perp.norm() / std::max(0.1, ray_dist[obs_i])) * f_px;
+							if (raw_epipolar_px > deadzone_px) {
+								if (epipolar_huber > 0.0) {
+									epipolar_use_huber[obs_i] = true;
+								}
+								if (epipolar_scale > 0.0) {
+									epipolar_sigma_px[obs_i] =
+									    epipolar_scale * (raw_epipolar_px - deadzone_px);
+								}
+							}
+						}
+					}
+				}
+			}
+
 			for (uint32_t obs_i = 0; obs_i < keyframe.num_observations; obs_i++) {
 				const auto &observation = keyframe.observations[obs_i];
 				const auto &camera = fusion.cameras[keyframe.mosaic_idx][observation.camera_idx];
@@ -2044,14 +2315,17 @@ struct SensorFusionProblem
 				math_pose_invert(&observation.Tcv_world_cam, &Tcv_cam_world);
 
 				const int num_residuals = static_cast<int>(observation.num_points) * kNumLedResiduals;
-				ceres::LossFunction &camera_loss = this->cameraLossForResidualCount(num_residuals);
+				ceres::LossFunction &camera_loss =
+				    epipolar_use_huber[obs_i] ? this->epipolarLossForResidualCount(num_residuals)
+				                              : this->cameraLossForResidualCount(num_residuals);
 
 				blocks.keyframe_marginalization_residuals[keyframe_idx].push_back(
 				    problem.AddResidualBlock(                        //
 				        anchorJacobians(                             //
 				            new StaticCameraObservationCostFunction( //
 				                new StaticCameraObservationCostFunctor{
-				                    camera.params, observation, isometryFromPose(Tcv_cam_world)}, //
+				                    camera.params, observation, isometryFromPose(Tcv_cam_world),
+				                    epipolar_sigma_px[obs_i]},                                    //
 				                num_residuals),                                                   //
 				            {{keyframe_block.anchorData(), &this->pose_with_velocity_manifold},
 				             {device_imu_extrinsics_block.anchorData(), &this->quaternion_manifold}}),
@@ -2092,6 +2366,32 @@ struct SensorFusionProblem
 
 				auto &start_imu_bias_block = blocks.keyframe_imu_biases[start_age_idx];
 				auto &end_imu_bias_block = blocks.keyframe_imu_biases[end_age_idx];
+
+				// Zero velocity at the end of an interval the device lay still over, see the ZUPT
+				// options.
+				const double zupt_head_sigma = debug_get_float_option_sensor_fusion_zupt_head_sigma();
+				const double zupt_sigma = fusion.head && zupt_head_sigma > 0.0
+				                              ? zupt_head_sigma
+				                              : debug_get_float_option_sensor_fusion_zupt_sigma();
+				const int64_t zupt_devices = debug_get_num_option_sensor_fusion_zupt_devices();
+				if (zupt_sigma > 0.0 && ((fusion.head && (zupt_devices & 1) != 0) ||
+				                         (!fusion.head && (zupt_devices & 2) != 0))) {
+					const PreintegratedImuSamples &pi = preintegration.imu_preintegration;
+					const double w = std::min(1.0, std::abs(pi.Q_start_end.w()));
+					const double rate = pi.dt > 0.0 ? 2.0 * std::acos(w) / pi.dt : 1e9;
+					const double force = pi.dt > 0.0 ? pi.delta_velocity.norm() / pi.dt : 0.0;
+					if (rate < debug_get_float_option_sensor_fusion_zupt_rate() &&
+					    std::abs(force - MATH_GRAVITY_M_S2) <
+					        debug_get_float_option_sensor_fusion_zupt_accel()) {
+						blocks.keyframe_marginalization_residuals[end_age_idx].push_back(
+						    problem.AddResidualBlock(
+						        anchorJacobians(new ZeroVelocityCostFunction(
+						                            new ZeroVelocityCostFunctor{zupt_sigma}),
+						                        {{end_keyframe_block.anchorData(),
+						                          &this->pose_with_velocity_manifold}}),
+						        nullptr, end_keyframe_block.data()));
+					}
+				}
 
 				// Preintegration residual
 				blocks.keyframe_marginalization_residuals[start_age_idx].push_back(
@@ -2138,13 +2438,21 @@ struct SensorFusionProblem
 				    this->priorNamesBlockLocked(ParameterBlockRef::Kind::KeyframeImuBias, keyframe_idx);
 
 				if (!prior_carries_bias) {
+					const bool fixed_anchor =
+					    !fusion.head && debug_get_num_option_sensor_fusion_bias_anchor() == 1;
+					const xrt_vec3_f64 &anchor_accel_bias =
+					    fixed_anchor ? device.calibrated_accel_bias : device.latest_accel_bias;
+					const xrt_vec3_f64 &anchor_gyro_bias =
+					    fixed_anchor ? device.calibrated_gyro_bias : device.latest_gyro_bias;
+					const xrt_vec3_f64 &anchor_accel_scale =
+					    fixed_anchor ? device.calibrated_accel_scale : device.latest_accel_scale;
 					blocks.keyframe_marginalization_residuals[keyframe_idx].push_back(
 					    problem.AddResidualBlock(
 					        anchorJacobians(
 					            new ImuBiasAnchorCostFunction(new ImuBiasAnchorCostFunctor(
-					                {ImuBias<double>(map_vec3_f64(device.latest_accel_bias),
-					                                 map_vec3_f64(device.latest_gyro_bias),
-					                                 map_vec3_f64(device.latest_accel_scale))})),
+					                {ImuBias<double>(map_vec3_f64(anchor_accel_bias),
+					                                 map_vec3_f64(anchor_gyro_bias),
+					                                 map_vec3_f64(anchor_accel_scale))})),
 					            {{oldest_bias.anchorData(), nullptr}}), //
 					        nullptr,                                    //
 					        oldest_bias.data()));                       //
@@ -2735,7 +3043,8 @@ SensorFusion::runFusionLocked()
 	const int num_residuals = problem.NumResiduals();
 
 	ceres::Solver::Options options{};
-	options.max_num_iterations = 15;
+	const int64_t head_iters = debug_get_num_option_sensor_fusion_head_iterations();
+	options.max_num_iterations = this->head && head_iters > 0 ? static_cast<int>(head_iters) : kWindowSolveIterations;
 	/*
 	 * The problem is block sparse: a keyframe only touches its own camera observations and the two IMU factors
 	 * either side of it.
@@ -2775,34 +3084,6 @@ SensorFusion::runFusionLocked()
 	SolveSnapshot &snapshot = this->snapshot;
 	this->problem->fillSolvedSnapshot(snapshot);
 
-#ifdef XRT_FEATURE_RERUN
-	if (this->rerun_context) {
-		/*
-		 * Logging a solve means serializing the whole window out to the stream, which is far too long to
-		 * hold the queue shut for. Nothing here is reachable from another thread, so it does not need to be
-		 * held for.
-		 */
-		os_thread_helper_unlock(&this->thread);
-
-		snapshot.num_residuals = num_residuals;
-		snapshot.num_parameter_blocks = problem.NumParameterBlocks();
-		snapshot.num_iterations = static_cast<uint32_t>(summary.iterations.size());
-		snapshot.initial_rms_sigma = residualRmsSigma(summary.initial_cost, num_residuals);
-		snapshot.final_rms_sigma = residualRmsSigma(summary.final_cost, num_residuals);
-		snapshot.solve_time_s = summary.total_time_in_seconds;
-		snapshot.termination = ceres::TerminationTypeToString(summary.termination_type);
-
-		this->rerun_context->logSolve(snapshot);
-
-		/*
-		 * Numbered after the fact, so the first solve is 0 and the logger's sequence timeline lines up with
-		 * how many solves have actually been logged.
-		 */
-		snapshot.solve_index += 1;
-
-		os_thread_helper_lock(&this->thread);
-	}
-#endif
 
 	bool device_updated = false;
 	for (uint32_t i = 0; i < snapshot.num_keyframes; i++) {
@@ -2892,7 +3173,7 @@ SensorFusion::runFusionLocked()
 			}
 			if (have_carried && !was_held) {
 				offset = decayedBlendOffset(this->device.blend_offset, this->device.blend_offset_ns,
-				                            now_ns) -
+				                            now_ns, this->head) -
 				         (keyframe.device.Tcv_world_device.position - carried_position);
 				const float snap_m =
 				    static_cast<float>(debug_get_num_option_sensor_fusion_blend_snap_mm()) / 1000.0f;
@@ -2961,21 +3242,6 @@ SensorFusion::SensorFusion(t_constellation_device_id_t id, const t_constellation
       sample_queue()                                       //
 {
 	this->problem = new SensorFusionProblem();
-
-	if (debug_get_bool_option_sensor_fusion_enable_rerun()) {
-#ifdef XRT_FEATURE_RERUN
-		this->rerun_context = std::make_unique<RerunContext>(this->device.id);
-		SF_INFO(this, "Sensor fusion Rerun stream enabled");
-
-		if (debug_get_bool_option_sensor_fusion_rerun_spawn()) {
-			this->rerun_context->spawnViewer();
-		} else {
-			this->rerun_context->stream->connect_grpc().exit_on_failure();
-		}
-#else
-		SF_ERROR(this, "Rerun stream requested but XRT_FEATURE_RERUN is not enabled");
-#endif
-	}
 
 	// Everything the fusion thread touches has to exist before it is let loose on it.
 	os_thread_helper_init(&this->thread);
@@ -3109,14 +3375,42 @@ SensorFusion::requestReset()
 }
 
 void
+SensorFusion::pushCameraAbsent(uint32_t mosaic_idx, uint32_t camera_idx, timepoint_ns timestamp_ns)
+{
+	if (!debug_get_bool_option_sensor_fusion_absent_notice() || mosaic_idx >= this->camera_absent_ns.size() ||
+	    camera_idx >= this->camera_absent_ns[mosaic_idx].size()) {
+		return;
+	}
+
+	os_thread_helper_lock(&this->thread);
+	this->camera_absent_ns[mosaic_idx][camera_idx] = timestamp_ns;
+	// Wakes a solve that is waiting for the rest of this exposure.
+	this->absent_wake_pending = true;
+	os_thread_helper_signal_locked(&this->thread);
+	os_thread_helper_unlock(&this->thread);
+}
+
+void
 SensorFusion::processCameraSampleLocked(const constellation::CameraSample &sample)
 {
 	Keyframe *keyframe = nullptr;
 
 	if (this->reset_requested.exchange(false) && this->num_keyframes > 0) {
+		const bool reset_biases = debug_get_bool_option_sensor_fusion_reset_biases();
+		SF_WARN(this,
+		        "Device %d: the fusion starts over, asked by the tracker; the window had the accelerometer bias "
+		        "(%.3f %.3f %.3f) scale (%.4f %.4f %.4f), gyro bias (%.4f %.4f %.4f)%s",
+		        this->device.id, this->device.latest_accel_bias.x, this->device.latest_accel_bias.y,
+		        this->device.latest_accel_bias.z, this->device.latest_accel_scale.x, this->device.latest_accel_scale.y,
+		        this->device.latest_accel_scale.z, this->device.latest_gyro_bias.x, this->device.latest_gyro_bias.y,
+		        this->device.latest_gyro_bias.z, reset_biases ? ", back to the calibration's." : ".");
+		if (reset_biases) {
+			this->device.latest_accel_bias = this->device.calibrated_accel_bias;
+			this->device.latest_gyro_bias = this->device.calibrated_gyro_bias;
+			this->device.latest_accel_scale = this->device.calibrated_accel_scale;
+		}
 		this->dropWindowLocked();
 		this->num_resets_requested++;
-		SF_DEBUG(this, "Device %d: window dropped, its solves kept disagreeing with it.", this->device.id);
 	}
 
 	const constellation::DeviceState *device_state = nullptr;
@@ -3217,13 +3511,92 @@ SensorFusion::processCameraSampleLocked(const constellation::CameraSample &sampl
 		 * solve, as after a gap past kMaxTimeBetweenKeyframesSeconds, the next frame finds it again (see
 		 * getTrackedPose).
 		 */
+		auto resetBiasesIfStale = [&]() {
+			if (this->head || !debug_get_bool_option_sensor_fusion_reset_stale_biases() ||
+			    !debug_get_bool_option_sensor_fusion_reset_biases()) {
+				return;
+			}
+			const auto &ab = this->device.latest_accel_bias;
+			const auto &gb = this->device.latest_gyro_bias;
+			const auto &sc = this->device.latest_accel_scale;
+			const bool at_bound =
+			    std::abs(ab.x) >= 0.8 * kMaxAccelBias || std::abs(ab.y) >= 0.8 * kMaxAccelBias ||
+			    std::abs(ab.z) >= 0.8 * kMaxAccelBias || std::abs(gb.x) >= 0.8 * kMaxGyroBias ||
+			    std::abs(gb.y) >= 0.8 * kMaxGyroBias || std::abs(gb.z) >= 0.8 * kMaxGyroBias ||
+			    sc.x <= kMinAccelScale + 0.04 || sc.x >= kMaxAccelScale - 0.05 ||
+			    sc.y <= kMinAccelScale + 0.04 || sc.y >= kMaxAccelScale - 0.05 ||
+			    sc.z <= kMinAccelScale + 0.04 || sc.z >= kMaxAccelScale - 0.05;
+			if (at_bound) {
+				this->device.latest_accel_bias = this->device.calibrated_accel_bias;
+				this->device.latest_gyro_bias = this->device.calibrated_gyro_bias;
+				this->device.latest_accel_scale = this->device.calibrated_accel_scale;
+			}
+		};
+
 		const int64_t gap_restart = debug_get_num_option_sensor_fusion_gap_restart();
 		if ((gap_restart >= 2 || (gap_restart == 1 && this->head)) && this->num_keyframes > 0 &&
 		    !imuBridges(this->device, this->keyframeLocked(0).timestamp_ns, sample.timestamp_ns)) {
 			SF_DEBUG(this, "Device %d seen again after %.0f ms, longer than its IMU samples bridge: the window starts over.",
 			         this->device.id, time_ns_to_s(sample.timestamp_ns - this->keyframeLocked(0).timestamp_ns) * 1000.0);
+			resetBiasesIfStale();
 			this->dropWindowLocked();
 			this->num_gap_restarts++;
+		}
+
+		/*
+		 * A controller seen again after a gap > 500 ms whose IMU samples still bridge (<= 512 samples): keep
+		 * the window when IMU dead reckoning still matches the new solve (avoiding unnecessary resets during
+		 * brief single-sensor occlusions), but drop it when the carried pose has already diverged past the
+		 * threshold so Ceres does not slam biases to their clamps to explain a large gap error.
+		 */
+		const int64_t touch_gap_disagree_mm = debug_get_num_option_sensor_fusion_touch_gap_disagree_mm();
+		if (!this->head && touch_gap_disagree_mm > 0 && this->num_keyframes > 0 &&
+		    this->device.has_latest_solve &&
+		    sample.timestamp_ns - this->keyframeLocked(0).timestamp_ns > 500 * U_TIME_1MS_IN_NS &&
+		    sample.timestamp_ns > this->device.latest_solve_time_ns) {
+			std::array<xrt_imu_sample, kImuBufferSize> samples_buf;
+			uint32_t num_samples = 0;
+			xrt_imu_sample raw_first_after;
+			const ImuCollectResult res = collectImuSamplesForRange(this->device,
+			                                                       this->device.latest_solve_time_ns,
+			                                                       sample.timestamp_ns,
+			                                                       samples_buf,
+			                                                       num_samples,
+			                                                       raw_first_after);
+			if ((res == ImuCollectResult::Ok || res == ImuCollectResult::NoSampleAfterEnd) && num_samples > 0) {
+				std::optional<xrt_imu_sample> first_after =
+				    res == ImuCollectResult::Ok ? std::optional<xrt_imu_sample>(raw_first_after)
+				                                : std::nullopt;
+				xrt_space_relation predicted = XRT_SPACE_RELATION_ZERO;
+				const double grav = this->snapshot.world_gravity_mag > 0.0
+				                        ? this->snapshot.world_gravity_mag
+				                        : MATH_GRAVITY_M_S2;
+				integrateToTimestamp(grav,
+				                     this->device.latest_solve_time_ns,
+				                     this->device.Tcv_world_device_latest,
+				                     this->device.latest_world_velocity,
+				                     this->device.latest_accel_bias,
+				                     this->device.latest_gyro_bias,
+				                     this->device.latest_accel_scale,
+				                     std::span<const xrt_imu_sample>(samples_buf.data(), num_samples),
+				                     first_after,
+				                     predicted);
+				xrt_vec3 obs_world_pos;
+				math_pose_transform_point(&observation.Tcv_world_cam,
+				                          &observation.Tcv_cam_device_seed.position,
+				                          &obs_world_pos);
+				const float off_mm = m_vec3_len(predicted.pose.position - obs_world_pos) * 1000.0f;
+				if (off_mm > static_cast<float>(touch_gap_disagree_mm)) {
+					SF_DEBUG(this,
+					         "Device %d seen again after %.0f ms with %.0f mm IMU disagreement: the window starts over.",
+					         this->device.id,
+					         time_ns_to_s(sample.timestamp_ns - this->keyframeLocked(0).timestamp_ns) * 1000.0,
+					         off_mm);
+					resetBiasesIfStale();
+					this->dropWindowLocked();
+					this->num_gap_restarts++;
+				}
+			}
 		}
 
 		/*
@@ -3236,6 +3609,7 @@ SensorFusion::processCameraSampleLocked(const constellation::CameraSample &sampl
 		if (!this->head && touch_gap_ms > 0 && this->num_keyframes > 0 &&
 		    sample.timestamp_ns - this->keyframeLocked(0).timestamp_ns >
 		        static_cast<timepoint_ns>(touch_gap_ms) * U_TIME_1MS_IN_NS) {
+			resetBiasesIfStale();
 			this->dropWindowLocked();
 			this->num_gap_restarts++;
 		}
@@ -3244,6 +3618,12 @@ SensorFusion::processCameraSampleLocked(const constellation::CameraSample &sampl
 		if (this->num_keyframes > 0 &&
 		    time_ns_to_s(sample.timestamp_ns - this->keyframeLocked(0).timestamp_ns) >
 		        kMaxTimeBetweenKeyframesSeconds) {
+			if (!this->head && debug_get_bool_option_sensor_fusion_reset_stale_biases() &&
+			    debug_get_bool_option_sensor_fusion_reset_biases()) {
+				this->device.latest_accel_bias = this->device.calibrated_accel_bias;
+				this->device.latest_gyro_bias = this->device.calibrated_gyro_bias;
+				this->device.latest_accel_scale = this->device.calibrated_accel_scale;
+			}
 			this->resetLocked();
 		}
 
@@ -3277,6 +3657,14 @@ SensorFusion::newestKeyframeMissingCameraLocked() const
 				found = true;
 				break;
 			}
+		}
+		// That camera has already finished this exposure without the device: nothing more is coming from it.
+		const uint32_t cam = previous.observations[i].camera_idx;
+		if (!found && newest.mosaic_idx < this->camera_absent_ns.size() &&
+		    cam < this->camera_absent_ns[newest.mosaic_idx].size()) {
+			const timepoint_ns absent_ns = this->camera_absent_ns[newest.mosaic_idx][cam];
+			found =
+			    absent_ns != 0 && std::abs(absent_ns - newest.timestamp_ns) <= kKeyframeGroupingToleranceNs;
 		}
 		if (!found) {
 			return true;
@@ -3340,7 +3728,7 @@ SensorFusion::waitIdle()
 {
 	while (true) {
 		os_thread_helper_lock(&this->thread);
-		const bool idle = this->sample_queue.empty() && !this->busy;
+		const bool idle = this->sample_queue.empty() && !this->busy && !this->absent_wake_pending;
 		os_thread_helper_unlock(&this->thread);
 
 		if (idle) {
@@ -3786,7 +4174,7 @@ SensorFusion::getTrackedPose(timepoint_ns requested_time_ns,
 		math_quat_rotate(&out_relation.pose.orientation, &Qcv_imu_model, &out_relation.pose.orientation);
 		// What is left of the last correction's blend fades out on the held pose as on the carried one.
 		out_relation.pose.position = out_relation.pose.position +
-		                             decayedBlendOffset(blend_offset, blend_offset_ns, blendNowNs());
+		                             decayedBlendOffset(blend_offset, blend_offset_ns, blendNowNs(), this->head);
 
 		math_pose_convert_from_opencv(&out_relation.pose, &out_relation.pose);
 		math_vec3_convert_from_opencv(&out_relation.linear_velocity, &out_relation.linear_velocity);
@@ -3911,7 +4299,7 @@ SensorFusion::getTrackedPose(timepoint_ns requested_time_ns,
 
 	if (for_app) {
 		out_relation.pose.position = out_relation.pose.position +
-		                             decayedBlendOffset(blend_offset, blend_offset_ns, blendNowNs());
+		                             decayedBlendOffset(blend_offset, blend_offset_ns, blendNowNs(), this->head);
 	}
 
 	// Convert to OpenXR coordinate space before outputting

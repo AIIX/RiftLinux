@@ -343,6 +343,16 @@ render_sub_alloc_ubo_alloc_and_write(struct vk_bundle *vk,
  */
 
 /*!
+ * RiftLinux: the timestamps in @ref render_resources::query_pool: the frame's GPU work starts (0) and ends (1); on the
+ * compute path the layer pass starts (2) and ends (3) when layers are composed.
+ */
+#define RENDER_TIMESTAMP_START 0
+#define RENDER_TIMESTAMP_END 1
+#define RENDER_TIMESTAMP_LAYERS_START 2
+#define RENDER_TIMESTAMP_LAYERS_END 3
+#define RENDER_TIMESTAMP_COUNT 4
+
+/*!
  * Holds all pools and static resources for rendering.
  */
 struct render_resources
@@ -386,6 +396,15 @@ struct render_resources
 	VkCommandPool cmd_pool;
 
 	VkQueryPool query_pool;
+
+	/*!
+	 * RiftLinux: which of @ref query_pool's timestamps this frame wrote (bit per index): the frame's start and end,
+	 * and on the compute path the layer pass's start and end when layers are composed (RENDER_TIMESTAMP_*).
+	 */
+	uint32_t timestamps_written;
+
+	//! RiftLinux: this frame's layer pass drew frosted glass (render_backdrop.c) in at least one view.
+	bool frame_backdrop;
 
 
 	/*
@@ -759,6 +778,15 @@ render_resources_get_timestamps(struct render_resources *r, uint64_t *out_gpu_st
  */
 bool
 render_resources_get_duration(struct render_resources *r, uint64_t *out_gpu_duration_ns);
+
+/*!
+ * RiftLinux: how long the latest frame's layer pass took on the GPU, when that frame composed layers on the compute
+ * path; false otherwise. Same conditions as @ref render_resources_get_duration (the GPU work has completed).
+ *
+ * @public @memberof render_resources
+ */
+bool
+render_resources_get_layer_pass_duration(struct render_resources *r, uint64_t *out_gpu_duration_ns);
 
 
 /*
@@ -1371,6 +1399,9 @@ struct render_backdrop_request
 	float saturation;
 	float mask_alpha;
 	struct xrt_colour_rgba_f32 tint;
+	//! Where the layer can show in this view (its layer culling rectangle, view 0..1 min x, y, max x, y; may reach
+	//! far outside): its blurred backdrop is made only there and as far around as the blur reaches.
+	float bounds[4];
 };
 
 /*!
@@ -1505,7 +1536,7 @@ struct render_compute_layer_ubo_data
 		uint32_t value;
 		uint32_t linear_target; // Non-zero: store linear values (render_resources::scratch_linear).
 		uint32_t supersample_filter; // Non-zero: shrunk layers filtered (render_output_settings::supersample_filter).
-		uint32_t padding2;
+		uint32_t hdr_slots_counted;  // HDR slots whose brightness this view counts (highest + 1); 0: none.
 	} layer_count;
 
 	struct xrt_normalized_rect pre_transform;
@@ -1617,6 +1648,13 @@ struct render_compute_layer_ubo_data
 		//! HDR layers, see render_compute_hdr_layer; hdr_range[3] the layer's histogram slot + 1.
 		float hdr_source[4];
 		float hdr_range[4];
+
+		/*!
+		 * RiftLinux: where the layer can show in this view (view uv, min x y, max x y), a few pixels wide of
+		 * it; outside it the layer adds nothing and the shader passes it by. Everywhere for layers that fill
+		 * the view or reach behind the eye.
+		 */
+		float bounds[4];
 	} layers[RENDER_MAX_LAYERS];
 };
 
@@ -1759,6 +1797,14 @@ render_compute_begin(struct render_compute *render);
  */
 bool
 render_compute_end(struct render_compute *render);
+
+/*!
+ * RiftLinux: a timestamp (RENDER_TIMESTAMP_*) written once all work recorded so far has completed.
+ *
+ * @public @memberof render_compute
+ */
+void
+render_compute_write_timestamp(struct render_compute *render, uint32_t index);
 
 /*!
  * Updates the given @p descriptor_set and dispatches the layer shader. Unlike

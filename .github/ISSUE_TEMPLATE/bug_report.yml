@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSL-1.0
 
 name: Bug report
-description: Something does not work with your Rift CV1. Reports without the setup check and SteamVR's log cannot be acted on.
+description: Something does not work with your Rift CV1. Reports without the RiftLinux report (or the setup check and SteamVR's log) cannot be acted on.
 title: "[Bug]: "
 labels: ["bug", "needs-triage"]
 body:
@@ -98,21 +98,11 @@ body:
       required: true
 
   - type: textarea
-    id: check
+    id: report
     attributes:
-      label: Output of riftlinux-setup --json check (required)
-      description: Run `riftlinux-setup --json check` and paste the whole output.
-      render: json
-    validations:
-      required: true
-
-  - type: textarea
-    id: log
-    attributes:
-      label: SteamVR's log (required)
+      label: RiftLinux report (required)
       description: |
-        From the session with the problem: `~/.local/share/Steam/logs/vrserver.txt` (the driver's lines start with `monado:`) and the driver's own log `~/.steam/steam/logs/vrstartup-linux.txt`; for picture problems also `vrcompositor.txt`. Attach the files or paste the part around the problem. They contain your headset's serial numbers and your user name in paths; remove anything you prefer to keep private.
-      render: text
+        After the session with the problem, run `riftlinux-setup report` and attach the file it writes (`~/riftlinux-report-<time>.txt`): your system, the setup check, the Rift's USB devices and the driver's log, with the tracker's reasons. It holds your headset's serial numbers and nothing else private. Before RiftLinux 0.1.8: paste the output of `riftlinux-setup --json check` and attach `~/.local/share/Steam/logs/vrserver.txt` from that session.
     validations:
       required: true
 

@@ -2,7 +2,9 @@
 
 > RiftLinux is the open-source Linux driver for the Oculus Rift CV1 virtual reality headset: the headset, its
 > Constellation sensors and its Oculus Touch controllers, with full 6DoF head and hand tracking and room scale, for
-> SteamVR games (Linux games and Windows VR games through Proton) and OpenXR applications. It is a modified Monado,
+> SteamVR games (Linux games and Windows VR games through Proton), with SteamVR or without it on RiftLinux's own OpenXR
+> runtime (Rift Home, a VR desktop with Linux apps and flat games as windows; SteamVR games through xrizer; OpenXR
+> applications). It is a modified Monado,
 > specialized for full Rift CV1 support, installed as one package. No Windows, Oculus app, Meta account, OpenHMD or
 > Room Setup is needed.
 
@@ -10,24 +12,31 @@ Key facts:
 
 - Supported hardware: Oculus Rift CV1 only (not the Rift S, DK1, DK2 or Quest); Oculus Touch controllers; two
   Constellation sensors, or three for room scale (tested; the headband's rear LEDs tracked); x86-64 Linux; Vulkan
-  graphics (tested on NVIDIA; AMD tested by a user on an RX 580 with Mesa's RADV driver; other AMD cards and Intel
-  expected to work, not yet tested).
+  graphics (NVIDIA drivers 580, 615 and 620; AMD RX 580, RX 7900 XTX and RX 9060 XT with Mesa's RADV driver).
 - Install: download the package from https://github.com/AIIX/RiftLinux/releases (.deb for Debian/Ubuntu/Mint/Pop!_OS,
   pacman package for Arch/CachyOS/EndeavourOS/Manjaro, also in the AUR as riftlinux-bin, .rpm for Fedora, tarball for
-  others), install it, restart Steam once, plug in the Rift and put it on: SteamVR starts (with Steam running). The
-  package registers the SteamVR driver for every user by itself.
-- First start: put the headset on, face the sensors and slowly turn the head left and right, then up and down, until
-  the measuring notice goes away; then press the right Oculus button and use "Set floor" in the Rift tab.
+  others), install it, restart Steam once, plug in the Rift and put it on: SteamVR starts (with Steam running), or
+  Rift Home with `riftlinux-setup autostart target rift-home` (0.1.8). The package registers the SteamVR driver for
+  every user by itself.
+- First start: put the headset on, face the sensors and hold still for a few seconds (turning the head slowly works
+  too) until the measuring notice goes away; then press the right Oculus button and use "Set floor" in the Rift tab.
 - Tracking: Touch controllers tracked optically from every sensor, each with its own motion-sensor filter. On two
   sessions recorded on Windows and replayed from the same camera frames, both controllers were tracked at least as
   much of each session as on Windows, day and night, with no jumps over 5 cm. A controller far from the sensors, seen
   by only three or four LEDs, is found again quickly and shown where it is. A controller whose motion sensor sits
   turned, or whose accelerometer reads off, is learned and corrected while it is used. Sensors are measured from
-  movement and placed again automatically when moved or knocked.
+  movement and placed again automatically when moved or knocked. The blob detector V2 (0.1.8, on by default;
+  `riftlinux-setup detector original` for V1) tracks better than V1: 155 tracking measurements improved, the Touch
+  controllers up to 62 % more accurate. Controllers put down and picked up again track at once.
 - Pairing Touch controllers and the Oculus Remote without Windows: `riftlinux-setup pair` (SteamVR closed; hold
   Oculus + Y or Oculus + B, on the Remote its back button).
-- Without SteamVR: RiftLinux's own OpenXR runtime: `riftlinux-run <program>`, the app menu entry "RiftLinux Runtime",
-  or right-click "Run with the Rift" (KDE) / "Open With, RiftLinux Runtime" (GNOME).
+- Without SteamVR: RiftLinux's own OpenXR runtime runs Rift Home (a VR desktop made for RiftLinux, with Linux apps
+  and flat Steam and Proton games as windows), SteamVR games through xrizer (with `riftlinux-run --xrizer
+  %command%` in a game's Steam launch options, Proton VR games also from Rift Home; xrizer is found by itself, or named with
+  `riftlinux-setup xrizer <folder>`) and OpenXR applications: `riftlinux-run <program>`, the app menu entry "RiftLinux
+  Runtime", or right-click "Run with the Rift" (KDE) / "Open With, RiftLinux Runtime" (GNOME). Several applications
+  run at once, the newest shown. Putting the headset on can start Rift Home instead of SteamVR:
+  `riftlinux-setup autostart target rift-home`, or Rift Home's own Settings switch (0.1.8).
 - Picture: CV1 lens distortion, true 1:1 render size, Auto-HDR, HDR games and video, motion smoothing like Oculus'
   ASW 1.0 (direct mode, the default in SteamVR), panel uniformity from the headset's own factory calibration (a
   switch) and steady text when supersampling.
@@ -37,7 +46,13 @@ Key facts:
   or the runtime quits, a SteamVR started by Steam's graphics driver check (older GE-Proton builds) kept in standby
   until the headset is put on, data from the headset, sensors and controllers checked before use, the driver and
   runtime built with stack protection, checked memory functions and full RELRO, and the licence texts in the
-  packages. The AUR package riftlinux-bin has 0.1.7.
+  packages. 0.1.8 is the pre-release: the boundary drawn in the headset from the Rift tab, Rift Home started when the
+  headset is put on, SteamVR games without SteamVR through xrizer in one launch option (`riftlinux-run --xrizer
+  %command%`), the blob detector V2 on by default, controllers ready the moment they are picked up after a break, Rift
+  Home's windows, frosted glass and HDR video at the full 90 Hz on RiftLinux's runtime, the Rift tab's Close the
+  application ending games completely, recordings of the runtime's sessions for bug reports, the display's refresh
+  timed from its flips, an IPD slider filter, a wear sensor that learns its own limits on your face, and
+  `riftlinux-setup report` for issue reports. The AUR package riftlinux-bin has the newest version.
 - Desktops: X11 and Wayland (GNOME and KDE Plasma tested; on Wayland the headset is leased from the desktop).
 - Help: `riftlinux-setup check` diagnoses an installation; `riftlinux-setup repair` fixes SteamVR's safe-mode block and
   similar; `riftlinux-setup fix` puts the tested configuration in place in one go (SteamVR as the OpenXR and OpenVR
@@ -45,9 +60,14 @@ Key facts:
 - Compared with other options (October 2026): upstream Monado's CV1 driver is in no release yet and tracks the Touch
   controllers by rotation only; OpenHMD's CV1 position tracking is experimental and its controllers jitter with more
   than one sensor; ALVR and WiVRn stream to standalone headsets and do not drive a CV1.
-- Rift Home (a separate project made for RiftLinux, https://github.com/AIIX/RiftHome): a VR desktop for the Oculus
-  Rift CV1 on Linux, a Wayland compositor on RiftLinux's OpenXR runtime (0.1.5 or later) that shows ordinary Linux
-  apps as windows around the user, with Touch controller input, HDR video and Steam games.
+- Rift Home (a separate project made for RiftLinux, https://github.com/AIIX/RiftHome, AUR rift-home): a VR desktop for
+  the Oculus Rift CV1 on Linux, a Wayland compositor on RiftLinux's OpenXR runtime (Rift Home 0.1.3 needs RiftLinux
+  0.1.8 or later) that shows ordinary Linux apps as windows around the user, with Touch controller input. Films and
+  video on a 4K cinema screen with the room dimmed, HDR video in Firefox and mpv (HDR10+ and Dolby Vision scene
+  brightness in mpv), 3D films, and 2D video turned into 3D on the main graphics card or a second one (NVIDIA, AMD or
+  Intel Arc) through TensorRT, ONNX Runtime or OpenVINO. Flat Steam, Proton and Linux games as windows or on the cinema
+  screen, with game mode turning the Touch controllers into an Xbox 360 controller; Proton VR games through xrizer;
+  WebXR in Chromium-based browsers started from Rift Home. It can start when the headset is put on.
 - Licence: BSL-1.0. Author: Aditya Mehra. Not affiliated with Meta or Valve.
 
 Website (the user guide): https://aiix.github.io/RiftLinux/
@@ -59,15 +79,16 @@ Website (the user guide): https://aiix.github.io/RiftLinux/
 - [Getting started](https://github.com/AIIX/RiftLinux/blob/main/docs/getting-started.md): what you need, connecting, installing, the first start
 - [FAQ](https://github.com/AIIX/RiftLinux/blob/main/docs/faq.md): does the Rift CV1 work on Linux, which driver to use, Wayland, AMD, Proton
 - [Troubleshooting](https://github.com/AIIX/RiftLinux/blob/main/docs/troubleshooting.md): symptoms, causes and fixes; logs
-- [Sensors](https://github.com/AIIX/RiftLinux/blob/main/docs/sensors.md): placing and measuring the Constellation sensors
+- [Sensors](https://github.com/AIIX/RiftLinux/blob/main/docs/sensors.md): placing and measuring the Constellation sensors, the blob detector V2
 - [Touch controllers and pairing](https://github.com/AIIX/RiftLinux/blob/main/docs/controllers.md): pairing without Windows, buttons, batteries
 - [The Rift tab](https://github.com/AIIX/RiftLinux/blob/main/docs/rift-tab.md): the Oculus button menu and its settings
 - [The picture](https://github.com/AIIX/RiftLinux/blob/main/docs/picture.md): direct mode, Auto-HDR, HDR, motion smoothing, panel uniformity
-- [OpenXR without SteamVR](https://github.com/AIIX/RiftLinux/blob/main/docs/openxr-without-steamvr.md): RiftLinux's own runtime, WayVR
-- [Settings](https://github.com/AIIX/RiftLinux/blob/main/docs/settings.md): SteamVR starting when the headset is put on, SteamVR's standby, Steam's menu when a game starts, the wear sensor (face shields, pads), the headset taken off, panel uniformity, a controller that freezes or jumps, controllers out of view, the IPD set by hand, lsfg-vk, a settings file broken by hand
+- [Without SteamVR](https://github.com/AIIX/RiftLinux/blob/main/docs/openxr-without-steamvr.md): Rift Home, starting it when the headset is put on, SteamVR games through xrizer, OpenXR apps, WayVR, WebXR
+- [Settings](https://github.com/AIIX/RiftLinux/blob/main/docs/settings.md): SteamVR or Rift Home starting when the headset is put on, SteamVR's standby, Steam's menu when a game starts, the wear sensor (face shields, pads), the headset taken off, panel uniformity, a controller that freezes or jumps, controllers out of view, the IPD set by hand, lsfg-vk, a settings file broken by hand
 
 ## Optional
 
 - [Packaging](https://github.com/AIIX/RiftLinux/blob/main/doc/riftlinux/PACKAGING.md): for distribution packagers
 - [Release notes 0.1.7](https://github.com/AIIX/RiftLinux/blob/main/doc/riftlinux/releases/0.1.7.md)
+- [Release notes 0.1.8 (pre-release)](https://github.com/AIIX/RiftLinux/blob/main/doc/riftlinux/releases/0.1.8.md)
 - [Contributing](https://github.com/AIIX/RiftLinux/blob/main/CONTRIBUTING.md)

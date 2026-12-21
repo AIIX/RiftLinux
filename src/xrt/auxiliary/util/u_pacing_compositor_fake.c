@@ -20,6 +20,7 @@
 #include "util/u_trace_marker.h"
 
 #include <stdio.h>
+#include <string.h>
 #include <assert.h>
 #include <math.h>
 
@@ -42,6 +43,14 @@ DEBUG_GET_ONCE_FLOAT_OPTION(present_to_display_offset_ms, "U_PACING_COMP_PRESENT
 DEBUG_GET_ONCE_FLOAT_OPTION(min_comp_time_ms, "U_PACING_COMP_MIN_TIME_MS", 3.0f)
 DEBUG_GET_ONCE_FLOAT_OPTION(comp_time_fraction_percent, "U_PACING_COMP_TIME_FRACTION_PERCENT", 20.0f)
 DEBUG_GET_ONCE_BOOL_OPTION(live_stats, "U_PACING_LIVE_STATS", false)
+/*!
+ * RiftLinux: the compositor's time planned from what its frames take (wake-up to the end of their GPU work, the 95th
+ * percentile of the last second, plus 1 ms; at least U_PACING_COMP_MIN_TIME_MS, at most three quarters of a refresh).
+ * A fixed few milliseconds made every frame of a compositor busier than that come late (the head pose drawn for an
+ * earlier moment than it was shown) and the slowest miss the refresh. 0: the fixed time, for comparing.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(comp_adaptive, "U_PACING_COMP_ADAPTIVE", true)
+#define ADAPTIVE_FRAMES 90
 
 // We keep track of this number of frames.
 #define FRAME_COUNT 8
@@ -123,6 +132,13 @@ struct fake_timing
 
 	//! The amount of time that the application needs to render frame.
 	int64_t comp_time_ns;
+
+	//! RiftLinux, the planned compositor time from measured frames (comp_adaptive): the floor, the last frames'
+	//! times.
+	int64_t min_comp_time_ns;
+	int64_t adaptive_frame_ns[ADAPTIVE_FRAMES];
+	uint32_t adaptive_count;
+	int64_t adaptive_logged_ns;
 
 	//! This won't run out, trust me.
 	int64_t frame_id_generator;
@@ -277,6 +293,61 @@ calc_gpu_stats(struct fake_timing *ft, struct frame *f, int64_t gpu_start_ns, in
 }
 
 
+/*!
+ * RiftLinux: the compositor's planned time from its frames, once a second: raised at once to what the slowest twentieth
+ * took plus 1 ms, lowered by at most 0.25 ms a second (so it does not swing with a quiet second).
+ */
+static void
+adapt_comp_time(struct fake_timing *ft, struct frame *f, int64_t gpu_end_ns)
+{
+	if (!debug_get_bool_option_comp_adaptive() || f->when_woke_ns <= 0) {
+		return;
+	}
+	const int64_t frame_ns = gpu_end_ns - f->when_woke_ns;
+	if (frame_ns <= 0 || frame_ns > ft->frame_period_ns * 4) {
+		return;
+	}
+	ft->adaptive_frame_ns[ft->adaptive_count++] = frame_ns;
+	if (ft->adaptive_count < ADAPTIVE_FRAMES) {
+		return;
+	}
+	ft->adaptive_count = 0;
+
+	// The 95th percentile: insertion sort of a second's frames.
+	int64_t v[ADAPTIVE_FRAMES];
+	memcpy(v, ft->adaptive_frame_ns, sizeof(v));
+	for (int i = 1; i < ADAPTIVE_FRAMES; i++) {
+		const int64_t x = v[i];
+		int j = i;
+		while (j > 0 && v[j - 1] > x) {
+			v[j] = v[j - 1];
+			j--;
+		}
+		v[j] = x;
+	}
+	const int64_t p95_ns = v[ADAPTIVE_FRAMES * 95 / 100];
+	int64_t target_ns = p95_ns + U_TIME_1MS_IN_NS;
+	const int64_t max_ns = ft->frame_period_ns * 3 / 4;
+	target_ns = target_ns < ft->min_comp_time_ns ? ft->min_comp_time_ns : target_ns;
+	target_ns = target_ns > max_ns ? max_ns : target_ns;
+
+	const int64_t before_ns = ft->comp_time_ns;
+	if (target_ns > ft->comp_time_ns) {
+		ft->comp_time_ns = target_ns;
+	} else {
+		const int64_t step_ns = U_TIME_1MS_IN_NS / 4;
+		ft->comp_time_ns = target_ns > ft->comp_time_ns - step_ns ? target_ns : ft->comp_time_ns - step_ns;
+	}
+	const int64_t change_ns = ft->comp_time_ns - before_ns;
+	const int64_t now_ns = os_monotonic_get_ns();
+	if ((change_ns > U_TIME_1MS_IN_NS / 2 || change_ns < -(U_TIME_1MS_IN_NS / 2)) &&
+	    now_ns - ft->adaptive_logged_ns > 10LL * U_TIME_1S_IN_NS) {
+		ft->adaptive_logged_ns = now_ns;
+		UPC_LOG_I("Compositor time planned: %.1f ms (frames took %.1f ms or less 95 %% of the last second)",
+		          time_ns_to_ms_f(ft->comp_time_ns), time_ns_to_ms_f(p95_ns));
+	}
+}
+
 /*
  *
  * Member functions.
@@ -385,6 +456,7 @@ pc_info_gpu(
 	struct frame *f = get_frame_or_null(ft, frame_id);
 	if (f != NULL) {
 		calc_gpu_stats(ft, f, gpu_start_ns, gpu_end_ns);
+		adapt_comp_time(ft, f, gpu_end_ns);
 	}
 
 	if (u_metrics_is_active()) {
@@ -498,6 +570,7 @@ u_pc_fake_create(int64_t estimated_frame_period_ns, int64_t now_ns, struct u_pac
 	if (ft->comp_time_ns < min_comp_time_ns) {
 		ft->comp_time_ns = min_comp_time_ns;
 	}
+	ft->min_comp_time_ns = ft->comp_time_ns;
 
 	// Make the next present time be in the future.
 	ft->last_present_time_ns = now_ns + U_TIME_1MS_IN_NS * 50;

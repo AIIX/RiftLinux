@@ -23,16 +23,18 @@ Everyone in the project's spaces follows the [Code of Conduct](CODE_OF_CONDUCT.m
 A report we can act on has these parts:
 
 1. **What you did**, step by step: which game or app, what you did in it, when the problem appeared.
-2. **What you expected**, and **what happened instead**, with any message the headset, SteamVR or the desktop showed.
+2. **What you expected**, and **what happened instead**, with any message the headset, SteamVR, Rift Home or the desktop showed.
 3. **Your setup**:
    - the RiftLinux version (`cat /usr/lib/riftlinux/steamvr/rift-cv1/VERSION`);
    - the distribution, the desktop and its session (for example Ubuntu 25.04, GNOME, Wayland);
    - the graphics card and driver version (for example NVIDIA RTX 3080, driver 615.78);
-   - the SteamVR version, and how many sensors, on which USB ports (USB 2 or 3).
+   - SteamVR or RiftLinux's own runtime (Rift Home, `riftlinux-run`), the SteamVR or Rift Home version, and how many
+     sensors, on which USB ports (USB 2 or 3).
 4. **The output of `riftlinux-setup --json check`**: it shows the state of everything the driver depends on.
 5. **SteamVR's logs** from the session with the problem: `~/.local/share/Steam/logs/vrserver.txt` (the driver's
    lines start with `monado:`), the driver's own log `~/.steam/steam/logs/vrstartup-linux.txt` and, for picture
-   problems, `vrcompositor.txt`. Attach them or paste the part around the problem.
+   problems, `vrcompositor.txt`. Without SteamVR: `~/.cache/riftlinux/runtime.log`. Attach them or paste the part
+   around the problem. `riftlinux-setup report` gathers all of this into one file.
 6. **What you already tried** (optional, but it saves a round trip).
 
 The logs contain the serial numbers of your headset and sensors and your user name in file paths. That is fine to
@@ -40,7 +42,7 @@ share; remove anything you prefer to keep private.
 
 For tracking problems (jitter, jumps, a lost controller), say where the sensors stand (height, distance, angle) and
 whether it is day or night in the room, and attach a recording of a session that shows it: run
-`riftlinux-setup record on`, start SteamVR and do what shows the problem, then attach the newest
+`riftlinux-setup record on`, start SteamVR or Rift Home and do what shows the problem, then attach the newest
 `~/.cache/riftlinux/riftlinux-*.ctdata` and `~/.steam/steam/logs/vrstartup-linux.txt` (the tracker's details).
 Recording changes nothing you see; turn it off afterwards with `riftlinux-setup record off`. Recordings are large:
 if the issue does not take the file, say so and the maintainer asks for another way.
@@ -93,7 +95,7 @@ git push --force-with-lease
 Say in the pull request how you tested, on which hardware.
 
 - **Every change:** the SteamVR driver builds (`scripts/riftlinux/steamrt-build.sh <out dir>`) and SteamVR starts
-  with it; SteamVR's log shows no new errors.
+  with it, and so does RiftLinux's own runtime (`riftlinux-runtime`) for changes it uses; the logs show no new errors.
 - **Tracking:** replays of recorded sessions (`monado-constellation-replay`) show the same accepted solves as before
   where the change is not meant to alter them, and the change's effect where it is. Tracking changes are not merged
   without replay results.

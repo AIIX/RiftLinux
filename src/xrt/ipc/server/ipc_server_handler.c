@@ -19,6 +19,7 @@
 #include "util/u_screenshot.h"
 #include "util/u_notice.h"
 #include "util/u_time.h"
+#include "os/os_time.h"
 
 #include "server/ipc_server.h"
 #include "server/ipc_server_objects.h"
@@ -1377,8 +1378,15 @@ ipc_handle_compositor_layer_sync(volatile struct ipc_client_state *ics,
 	xrt_result_t xret = _update_layers(ics, &slot);
 	IPC_CHK_AND_RET(ics->server, xret, "_update_layers");
 
+	const int64_t commit_start_ns = (int64_t)os_monotonic_get_ns();
 	xrt_comp_layer_commit(ics->xc, sync_handle);
 	xrt_atomic_s64_inc_return(&((struct ipc_client_state *)ics)->frames_committed);
+	// RiftLinux: the application's xrEndFrame waits for this (a free slot: the compositor took the last frame).
+	const int64_t commit_ns = (int64_t)os_monotonic_get_ns() - commit_start_ns;
+	if (commit_ns > 5 * U_TIME_1MS_IN_NS) {
+		IPC_INFO(ics->server, "Layer commit (%u layers) took %.1f ms", slot.layer_count,
+		         (double)commit_ns / 1e6);
+	}
 
 
 	/*

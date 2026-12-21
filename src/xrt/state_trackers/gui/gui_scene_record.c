@@ -26,13 +26,7 @@
 #include "xrt/xrt_tracking.h"
 #include "xrt/xrt_frameserver.h"
 
-#ifdef XRT_BUILD_DRIVER_VF
-#include "vf/vf_interface.h"
-#endif
 
-#ifdef XRT_BUILD_DRIVER_DEPTHAI
-#include "depthai/depthai_interface.h"
-#endif
 
 #include "gui_imgui.h"
 #include "gui_common.h"
@@ -173,62 +167,6 @@ window_create(struct gui_program *p, const char *camera)
  *
  */
 
-#ifdef XRT_BUILD_DRIVER_DEPTHAI
-static void
-create_depthai_monocular(struct camera_window *cw)
-{
-	// Should we be using a DepthAI camera?
-	if (!cw->use.depthai_monocular) {
-		return;
-	}
-
-	cw->camera.xfs = depthai_fs_monocular_rgb(&cw->camera.xfctx);
-	if (cw->camera.xfs == NULL) {
-		U_LOG_W("Could not create depthai camera!");
-		return;
-	}
-
-	// No special pipeline needed.
-	struct xrt_frame_sink *tmp = &cw->base.sink;
-
-	// Hardcoded.
-	uint32_t mode_index = 0;
-
-	// Now that we have setup a node graph, start it.
-	xrt_fs_stream_start(cw->camera.xfs, tmp, XRT_FS_CAPTURE_TYPE_CALIBRATION, mode_index);
-}
-
-static void
-create_depthai_stereo(struct camera_window *cw)
-{
-	// Should we be using a DepthAI camera?
-	if (!cw->use.depthai_stereo) {
-		return;
-	}
-
-	struct depthai_slam_startup_settings settings = {0};
-	settings.frames_per_second = 60;
-	settings.half_size_ov9282 = false;
-	settings.want_cameras = true;
-	settings.want_imu = false;
-
-
-	cw->camera.xfs = depthai_fs_slam(&cw->camera.xfctx, &settings);
-	if (cw->camera.xfs == NULL) {
-		U_LOG_W("Could not create depthai camera!");
-		return;
-	}
-
-	// First grab the window sink.
-	struct xrt_frame_sink *tmp = &cw->base.sink;
-
-	struct xrt_slam_sinks sinks;
-	u_sink_combiner_create(&cw->camera.xfctx, tmp, &sinks.cams[0], &sinks.cams[1]);
-
-	// Now that we have setup a node graph, start it.
-	xrt_fs_slam_stream_start(cw->camera.xfs, &sinks);
-}
-#endif /* XRT_BUILD_DRIVER_DEPTHAI */
 
 
 /*
@@ -237,34 +175,6 @@ create_depthai_stereo(struct camera_window *cw)
  *
  */
 
-#ifdef XRT_BUILD_DRIVER_VF
-static void
-create_videotestsrc(struct camera_window *cw)
-{
-	uint32_t width = 1920;
-	uint32_t height = 960;
-	cw->camera.xfs = vf_fs_videotestsource(&cw->camera.xfctx, width, height);
-
-	// Just after the camera create a quirk stream.
-	struct u_sink_quirk_params qp;
-	U_ZERO(&qp);
-	qp.stereo_sbs = false;
-	qp.ps4_cam = false;
-	qp.leap_motion = false;
-
-	struct xrt_frame_sink *tmp = NULL;
-	u_sink_quirk_create(&cw->camera.xfctx, &cw->base.sink, &qp, &tmp);
-
-	window_set_camera_source( //
-	    cw,                   //
-	    width,                //
-	    height,               //
-	    XRT_FORMAT_R8G8B8);   //
-
-	// Now that we have setup a node graph, start it (mode index is hardcoded to 0).
-	xrt_fs_stream_start(cw->camera.xfs, tmp, XRT_FS_CAPTURE_TYPE_CALIBRATION, 0);
-}
-#endif /* XRT_BUILD_DRIVER_VF */
 
 
 /*
@@ -419,25 +329,11 @@ gui_scene_record(struct gui_program *p, const char *camera)
 
 	rs->window = window_create(p, camera);
 
-#ifdef XRT_BUILD_DRIVER_DEPTHAI
-	if (!window_has_source(rs->window)) {
-		create_depthai_monocular(rs->window);
-	}
-
-	if (!window_has_source(rs->window)) {
-		create_depthai_stereo(rs->window);
-	}
-#endif
 
 	if (!window_has_source(rs->window)) {
 		xrt_prober_list_video_devices(p->xp, on_video_device, rs->window);
 	}
 
-#ifdef XRT_BUILD_DRIVER_VF
-	if (!window_has_source(rs->window)) {
-		create_videotestsrc(rs->window);
-	}
-#endif
 
 	gui_scene_push_front(p, &rs->base);
 }

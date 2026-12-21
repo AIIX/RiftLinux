@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include "rift_ipd_filter.h"
+#include "rift_wear_learn.h"
 #include "xrt/xrt_byte_order.h"
 
 #include "util/u_notice.h"
@@ -1138,6 +1140,8 @@ struct rift_hmd
 	//! The reading the slider rests at (within its jitter), and since when.
 	float ipd_still_mm;
 	timepoint_ns ipd_still_ns;
+	//! The slider's reading turned into the distance in use (rift_ipd_filter.h; RIFT_IPD_FILTER=false: every 0.1 mm).
+	struct rift_ipd_filter ipd_filter;
 	//! What u_notice_set_ipd was last told (ipd_told_mm 0: nothing yet).
 	struct u_notice_ipd ipd_told;
 	float ipd_told_mm;
@@ -1157,6 +1161,11 @@ struct rift_hmd
 	timepoint_ns worn_last_ns;
 	//! CV1: worn by the wear sensor alone; what the tracker is told (the back strap is measured only while worn).
 	bool presence_sensor;
+
+	//! CV1: this headset's own wear sensor limits, learned (rift_wear_learn.h) or loaded; learning only while the
+	//! default limits are in use (wear_learn_on).
+	struct rift_wear_learn wear_learn;
+	bool wear_learn_on;
 
 	//! CV1: how the wear sensor is read (RIFT_WEAR_* options, from settings.json "headset"), set at creation.
 	struct

@@ -104,7 +104,8 @@ log(const char *fmt, ...)
 	vsnprintf(buf, sizeof(buf) - 1, fmt, args);
 	va_end(args);
 	strncat(buf, "\n", sizeof(buf) - strlen(buf) - 1);
-	vr::IVRDriverLog *driver_log = vr::VRDriverLog();
+	// Outside SteamVR (riftlinux-headset-watch) there is no driver context, and asking for its log would crash.
+	vr::IVRDriverLog *driver_log = vr::VRDriverContext() != nullptr ? vr::VRDriverLog() : nullptr;
 	if (driver_log != nullptr) {
 		driver_log->Log(buf);
 	} else {
@@ -217,12 +218,18 @@ struct Settings
 	bool wear_sensor = true;
 	int worn_above = kWornAbove;
 	int unworn_below = kUnwornBelow;
+	//! "steamvr": {"start_target": "app"}: putting the headset on (or picking it up) starts an application on
+	//! RiftLinux's own runtime instead of SteamVR, "start_app" (Rift Home's rift-home-start by default), from the
+	//! standalone watcher (riftlinux-headset-watch), which needs no Steam; Steam's watchdog then leaves it be.
+	bool target_app = false;
+	std::string app = "rift-home-start";
 
 	bool
 	operator!=(const Settings &o) const
 	{
 		return on != o.on || pick_up != o.pick_up || worn_by_motion != o.worn_by_motion ||
-		       wear_sensor != o.wear_sensor || worn_above != o.worn_above || unworn_below != o.unworn_below;
+		       wear_sensor != o.wear_sensor || worn_above != o.worn_above || unworn_below != o.unworn_below ||
+		       target_app != o.target_app || app != o.app;
 	}
 };
 
@@ -265,6 +272,24 @@ setting_int(const std::string &text, const char *key, int fallback)
 	return end != text.c_str() + i ? (int)v : fallback;
 }
 
+//! @p key's string value (no escapes but \\ and \"), or @p fallback.
+inline std::string
+setting_string(const std::string &text, const char *key, const std::string &fallback)
+{
+	size_t i = setting_at(text, key);
+	if (i == std::string::npos || i >= text.size() || text[i] != '"') {
+		return fallback;
+	}
+	std::string out;
+	for (i++; i < text.size() && text[i] != '"'; i++) {
+		if (text[i] == '\\' && i + 1 < text.size()) {
+			i++;
+		}
+		out += text[i];
+	}
+	return out;
+}
+
 inline Settings
 read_settings()
 {
@@ -280,6 +305,11 @@ read_settings()
 	s.wear_sensor = setting_bool(text, "wear_sensor", true);
 	s.worn_above = setting_int(text, "worn_above", kWornAbove);
 	s.unworn_below = setting_int(text, "unworn_below", kUnwornBelow);
+	s.target_app = setting_string(text, "start_target", "steamvr") == "app";
+	s.app = setting_string(text, "start_app", "rift-home-start");
+	if (s.app.empty()) {
+		s.app = "rift-home-start";
+	}
 	// Levels that cross each other fall back to the defaults, as in the driver.
 	if (s.unworn_below > s.worn_above || s.unworn_below < 0) {
 		s.worn_above = kWornAbove;
@@ -306,9 +336,28 @@ headset_in_use()
 		char exe[PATH_MAX];
 		const ssize_t len = readlink(link.c_str(), exe, sizeof(exe) - 1);
 		if (len <= 0) {
+			// A program given a capability hides its link from other processes: the runtime is still found
+			// by its name (SteamVR's server renames itself, but its link stays readable).
+			char comm[32] = "";
+			FILE *f = fopen((std::string("/proc/") + entry->d_name + "/comm").c_str(), "r");
+			if (f != nullptr) {
+				if (fgets(comm, sizeof(comm), f) == nullptr) {
+					comm[0] = '\0';
+				}
+				fclose(f);
+			}
+			comm[strcspn(comm, "\n")] = '\0';
+			busy = strcmp(comm, "monado-service") == 0;
 			continue;
 		}
 		exe[len] = '\0';
+		// A runtime still running after an update replaced its program reads "... (deleted)": it holds the
+		// headset.
+		const size_t n = strlen(exe);
+		const char deleted[] = " (deleted)";
+		if (n > sizeof(deleted) - 1 && strcmp(exe + n - (sizeof(deleted) - 1), deleted) == 0) {
+			exe[n - (sizeof(deleted) - 1)] = '\0';
+		}
 		const char *base = strrchr(exe, '/');
 		base = base != nullptr ? base + 1 : exe;
 		busy = strcmp(base, "vrserver") == 0 || strcmp(base, "monado-service") == 0;
@@ -626,9 +675,52 @@ unpack_gyro(const uint8_t *in, double out[3])
 	out[2] = 1e-4 * double(int32_t(z) >> 11);
 }
 
+/*!
+ * Starts @p command (through /bin/sh) fully detached: a new session, no inherited files, reaped at once (a child that
+ * forks it and ends). @p reason ("put on", "picked up") goes in RIFTLINUX_AUTOSTART_REASON for the application.
+ */
+inline bool
+start_app(const std::string &command, const char *reason)
+{
+	const pid_t child = fork();
+	if (child < 0) {
+		return false;
+	}
+	if (child == 0) {
+		setsid();
+		if (fork() != 0) {
+			_exit(0);
+		}
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+		if (syscall(SYS_close_range, 3u, ~0u, 0u) != 0) {
+			for (int fd = 3; fd < 4096; fd++) {
+				close(fd);
+			}
+		}
+		setenv("RIFTLINUX_AUTOSTART_REASON", reason, 1);
+		execl("/bin/sh", "sh", "-c", command.c_str(), (char *)nullptr);
+		_exit(127);
+	}
+	int status = 0;
+	waitpid(child, &status, 0);
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 class Watchdog
 {
 public:
+	/*!
+	 * The standalone watcher (riftlinux-headset-watch): starts the application when the start target is one
+	 * (steamvr.start_target "app"), and nothing SteamVR's; Steam's watchdog (the default) the other way round.
+	 */
+	void
+	set_standalone(bool standalone)
+	{
+		m_standalone = standalone;
+	}
+
 	void
 	start()
 	{
@@ -654,6 +746,7 @@ public:
 private:
 	std::atomic<bool> m_stop{true};
 	std::thread m_thread;
+	bool m_standalone = false;
 
 	int m_fd = -1;
 	int64_t m_keep_alive_ms = 0;
@@ -840,14 +933,19 @@ private:
 	void
 	run()
 	{
-		log("RiftLinux watchdog: SteamVR starts when the Rift is put on or picked up, as a click on it in Steam does");
 		m_settings = read_settings();
+		if (!m_standalone) {
+			log("RiftLinux watchdog: SteamVR starts when the Rift is put on or picked up, as a click on it "
+			    "in Steam "
+			    "does");
+		}
 		bool told_settings = false;
 		int64_t now = now_ms();
 		int64_t next_check_ms = 0;
 		int64_t next_find_ms = 0;
 		bool told_missing = false;
 		bool told_off = false;
+		bool told_other = false;
 		reset(now);
 		m_check_panel_ms = now + 5000;
 
@@ -871,7 +969,20 @@ private:
 					}
 				}
 				m_settings = read;
-				const bool on = m_settings.on;
+				// Steam's watchdog starts SteamVR, the standalone watcher an application: each only for
+				// its own start target (steamvr.start_target), the other one stays out of it.
+				const bool mine = m_settings.target_app == m_standalone;
+				const bool on = m_settings.on && mine;
+				if (m_settings.on && !mine && !told_other && m_standalone) {
+					log("RiftLinux headset watch: SteamVR is what putting the headset on starts "
+					    "(steamvr.start_target): Steam's watchdog does that");
+				} else if (m_settings.on && !mine && !told_other) {
+					log("RiftLinux watchdog: putting the headset on starts %s "
+					    "(steamvr.start_target app): "
+					    "riftlinux-headset-watch does that",
+					    m_settings.app.c_str());
+				}
+				told_other = m_settings.on && !mine;
 				// The panel left lit once SteamVR or the runtime has gone (display_off_if_on): checked 3 s after (the
 				// driver's own shutdown switches it off first), and once at the watchdog's start.
 				const bool in_use = headset_in_use();
@@ -893,7 +1004,7 @@ private:
 					}
 				}
 				// SteamVR's server finished but did not end (see finished_vrserver): after 10 s more, ended.
-				const pid_t finished = finished_vrserver();
+				const pid_t finished = m_standalone ? 0 : finished_vrserver();
 				if (finished != 0 && finished == m_finished_pid && now - m_finished_since_ms >= 10000) {
 					const bool ended = kill(finished, SIGKILL) == 0;
 					log("RiftLinux watchdog: SteamVR's server (process %d) finished its shutdown but did not end; %s",
@@ -904,7 +1015,7 @@ private:
 					m_finished_since_ms = now;
 				}
 				// SteamVR Home left after SteamVR has gone: asked to end after 10 s, made to 3 s later.
-				const pid_t home = leftover_steamvr_home();
+				const pid_t home = m_standalone ? 0 : leftover_steamvr_home();
 				if (home == 0 || home != m_home_pid) {
 					m_home_pid = home;
 					m_home_since_ms = now;
@@ -922,7 +1033,7 @@ private:
 					m_home_pid = 0;
 				}
 				// SteamVR the driver closed because its compositor stopped: started again once it is gone.
-				if (on && !headset_in_use() && take_restart_note()) {
+				if (on && !m_standalone && !headset_in_use() && take_restart_note()) {
 					log("RiftLinux watchdog: SteamVR was closed because its compositor stopped showing frames: "
 					    "asking Steam to start it again");
 					close_headset();
@@ -937,10 +1048,10 @@ private:
 					reset(now_ms());
 					continue;
 				}
-				if (!on && !told_off) {
+				if (!m_settings.on && !told_off) {
 					log("RiftLinux watchdog: off in settings (steamvr.start_when_put_on)");
 				}
-				told_off = !on;
+				told_off = !m_settings.on;
 				if (!on || headset_in_use()) {
 					close_headset();
 					reset(now);
@@ -1001,6 +1112,17 @@ private:
 			int wear = -1;
 			const char *reason = handle_report(buf, len, now_ms(), &wear);
 			if (reason == nullptr) {
+				continue;
+			}
+			if (m_standalone) {
+				log("RiftLinux headset watch: the Rift was %s (wear sensor %d): starting %s", reason,
+				    wear, m_settings.app.c_str());
+				close_headset();
+				if (!start_app(m_settings.app, reason)) {
+					log("RiftLinux headset watch: could not start %s", m_settings.app.c_str());
+				}
+				sleep_ms(kAfterWakeMs);
+				reset(now_ms());
 				continue;
 			}
 			if (strcmp(reason, "picked up") == 0) {

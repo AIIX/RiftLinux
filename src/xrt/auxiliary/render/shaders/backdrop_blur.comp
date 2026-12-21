@@ -21,21 +21,35 @@ layout(push_constant) uniform Params
 	// The Gaussian's standard deviation and how many pixels each side it reaches, in the small image's pixels.
 	float sigma;
 	int radius;
+	// The first pixel of the part this pass makes (the part the next step reads); the edges stay the view's.
+	ivec2 origin;
 } p;
+
+// The weights (RiftLinux): the same exp() of the same numbers for every pixel, made once per workgroup; a radius is
+// at most 48 (sigma at most 16).
+shared float rl_weights[97];
 
 void main()
 {
-	ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 xy = ivec2(gl_GlobalInvocationID.xy) + p.origin;
+	float k = -0.5 / max(p.sigma * p.sigma, 1e-4);
+	uint group_size = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+	for (uint t = gl_LocalInvocationIndex; t <= uint(2 * p.radius); t += group_size) {
+		int i = int(t) - p.radius;
+		rl_weights[t] = exp(k * float(i * i));
+	}
+	memoryBarrierShared();
+	barrier();
+
 	if (xy.x >= p.size.x || xy.y >= p.size.y) {
 		return;
 	}
-	float k = -0.5 / max(p.sigma * p.sigma, 1e-4);
 	vec4 sum = vec4(0.0);
 	float weights = 0.0;
 	for (int i = -p.radius; i <= p.radius; i++) {
 		// The view's edge repeats outwards.
 		ivec2 q = clamp(xy + p.dir * i, ivec2(0), p.size - 1);
-		float w = exp(k * float(i * i));
+		float w = rl_weights[i + p.radius];
 		sum += texelFetch(src, q, 0) * w;
 		weights += w;
 	}
