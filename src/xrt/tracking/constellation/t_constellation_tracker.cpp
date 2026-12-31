@@ -1,5 +1,6 @@
 // Copyright 2026, Beyley Cardellio
 // SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
+// SPDX-FileCopyrightText: 2026 asymptoto <asymptoto@asymptoto.de>
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -327,6 +328,40 @@ DEBUG_GET_ONCE_FLOAT_OPTION(constellation_tracker_gravity_clip_tolerance_deg,
                             "CONSTELLATION_TRACKER_GRAVITY_CLIP_TOLERANCE_DEG",
                             20.0f)
 DEBUG_GET_ONCE_NUM_OPTION(constellation_tracker_gravity_reanchor_leds, "CONSTELLATION_TRACKER_GRAVITY_REANCHOR_LEDS", 6)
+/*
+ * RiftLinux: the IMU's down drifts while a Touch keeps moving fast (Beat Saber), where the accelerometer, reading the
+ * hand's acceleration as much as gravity, can't pull it back. A recorded session drifted 15-18 degrees off what both
+ * sensors saw, and the gravity check then turned away every solve of that controller for 23 and 28 s.
+ *
+ * FOLLOW: an accepted Touch solve of CONSTELLATION_TRACKER_GRAVITY_REANCHOR_LEDS or more, fitting tightly, turns the
+ * IMU's down this fraction of the way towards its own. It passed the check, so it is within the tolerance, and a wrong
+ * solve 25-180 degrees off never pulls; the drift is taken out before it reaches the tolerance.
+ * ESCAPE: should it reach it anyway, a turned-away solve that a solve of another camera of the same moment agrees
+ * with on which way is down sets it again: a wrong solve of a near symmetric ring does not come out the same from
+ * two places.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(constellation_tracker_gravity_follow, "CONSTELLATION_TRACKER_GRAVITY_FOLLOW", true)
+DEBUG_GET_ONCE_FLOAT_OPTION(constellation_tracker_gravity_follow_gain,
+                            "CONSTELLATION_TRACKER_GRAVITY_FOLLOW_GAIN",
+                            0.05f)
+DEBUG_GET_ONCE_BOOL_OPTION(constellation_tracker_gravity_escape, "CONSTELLATION_TRACKER_GRAVITY_ESCAPE", true)
+//! FOLLOW: not while turning faster than this (rad/s), the camera's and the IMU's moments then differ too much.
+DEBUG_GET_ONCE_FLOAT_OPTION(constellation_tracker_gravity_follow_max_gyro,
+                            "CONSTELLATION_TRACKER_GRAVITY_FOLLOW_MAX_GYRO",
+                            3.0f)
+//! FOLLOW: not while resting this long, where the IMU alignment learns from the very disagreement this takes out.
+#define CT_GRAVITY_FOLLOW_REST_NS (250 * U_TIME_1MS_IN_NS)
+//! ESCAPE: both solves of this many LEDs or more, this close in time, agreeing this well, while turning this slowly.
+// 5 rad/s rather than 2: a recorded right controller seen by one sensor drifted 9-10 degrees off while swung, and
+// waited 17.3 s in all for a slow enough moment where both saw it; 11.5 s at 5 (12.1 s without FOLLOW and ESCAPE).
+#define CT_GRAVITY_ESCAPE_MIN_LEDS 8u
+#define CT_GRAVITY_ESCAPE_WINDOW_NS (20 * U_TIME_1MS_IN_NS)
+#define CT_GRAVITY_ESCAPE_AGREE_DEG 3.0f
+DEBUG_GET_ONCE_FLOAT_OPTION(constellation_tracker_gravity_escape_max_gyro,
+                            "CONSTELLATION_TRACKER_GRAVITY_ESCAPE_MAX_GYRO",
+                            5.0f)
+//! ESCAPE: farther off than this the solve is a flipped one, whatever agrees with it.
+#define CT_GRAVITY_ESCAPE_MAX_DEG 45.0f
 DEBUG_GET_ONCE_BOOL_OPTION(constellation_tracker_gravity_clip_unbind, "CONSTELLATION_TRACKER_GRAVITY_CLIP_UNBIND", true)
 
 /*
@@ -1099,7 +1134,8 @@ Camera::poseMatchesGravity(Device *device,
                            const CameraSample &sample,
                            const xrt_pose &Tcv_cam_device,
                            SolveSource source,
-                           uint32_t matched_blobs)
+                           uint32_t matched_blobs,
+                           std::optional<GravityEscapeSolve> *out_escape)
 {
 	xrt_vec3 camera_gravity;
 	xrt_vec3 device_gravity;
@@ -1118,6 +1154,15 @@ Camera::poseMatchesGravity(Device *device,
 		return true;
 	}
 
+	const std::optional<GravityEscapeSolve> escape =
+	    this->gravityEscape(device, sample, Tcv_cam_device, camera_gravity, error_rad, matched_blobs);
+	if (escape.has_value()) {
+		if (out_escape != nullptr) {
+			*out_escape = escape;
+		}
+		return true;
+	}
+
 	device->gravity_rejections_total.fetch_add(1);
 	const uint64_t rejected = device->gravity_rejections.tick(os_monotonic_get_ns());
 	if (rejected > 0) {
@@ -1129,6 +1174,82 @@ Camera::poseMatchesGravity(Device *device,
 	}
 
 	return false;
+}
+
+std::optional<Camera::GravityEscapeSolve>
+Camera::gravityEscape(Device *device,
+                      const CameraSample &sample,
+                      const xrt_pose &Tcv_cam_device,
+                      const xrt_vec3 &camera_gravity,
+                      float error_rad,
+                      uint32_t matched_blobs)
+{
+	if (!debug_get_bool_option_constellation_tracker_gravity_escape() || device->params.head ||
+	    device->imu_calibration.active.load() || matched_blobs < CT_GRAVITY_ESCAPE_MIN_LEDS ||
+	    error_rad > DEG_TO_RAD(CT_GRAVITY_ESCAPE_MAX_DEG) ||
+	    device->imu_tilt.lastGyro() >= debug_get_float_option_constellation_tracker_gravity_escape_max_gyro()) {
+		return std::nullopt;
+	}
+
+	// Gravity in the device frame as this solve has it (OpenCV), then world up in the device frame (OpenXR), as
+	// ImuTilt keeps it.
+	xrt_quat cam_to_device;
+	math_quat_invert(&Tcv_cam_device.orientation, &cam_to_device);
+	xrt_vec3 gravity_cv;
+	math_quat_rotate_vec3(&cam_to_device, &camera_gravity, &gravity_cv);
+	xrt_vec3 gravity_xr;
+	math_vec3_convert_from_opencv(&gravity_cv, &gravity_xr);
+	const xrt_vec3 up_device = m_vec3_normalize(m_vec3_mul_scalar(gravity_xr, -1.0f));
+
+	const uintptr_t camera_key = reinterpret_cast<uintptr_t>(this);
+	bool agreed = false;
+	float apart_deg = 0.0f;
+	{
+		Device::GravityEscape &escape = device->gravity_escape;
+		std::unique_lock<os::Mutex> lock(escape.lock);
+		const timepoint_ns apart_ns = sample.timestamp_ns > escape.timestamp_ns
+		                                  ? sample.timestamp_ns - escape.timestamp_ns
+		                                  : escape.timestamp_ns - sample.timestamp_ns;
+		if (escape.timestamp_ns != 0 && escape.camera_key != camera_key &&
+		    apart_ns <= CT_GRAVITY_ESCAPE_WINDOW_NS) {
+			apart_deg = RAD_TO_DEG(m_vec3_angle(up_device, escape.up_device));
+			agreed = apart_deg <= CT_GRAVITY_ESCAPE_AGREE_DEG;
+		}
+		// Kept while they agree: the solve is checked again once refined, against the same one.
+		if (!agreed) {
+			escape.timestamp_ns = sample.timestamp_ns;
+			escape.camera_key = camera_key;
+			escape.up_device = up_device;
+		}
+	}
+	if (!agreed) {
+		return std::nullopt;
+	}
+	return GravityEscapeSolve{up_device, apart_deg, error_rad};
+}
+
+void
+Camera::applyGravityEscape(Device *device,
+                           const CameraSample &sample,
+                           const GravityEscapeSolve &escape,
+                           uint32_t matched_blobs)
+{
+	{
+		std::unique_lock<os::Mutex> lock(device->gravity_escape.lock);
+		device->gravity_escape.timestamp_ns = 0;
+	}
+
+	device->imu_tilt.reanchor(sample.timestamp_ns, escape.up_device);
+	device->gravity_escapes_total.fetch_add(1);
+	const uint64_t escapes = device->gravity_escapes.tick(os_monotonic_get_ns());
+	if (escapes > 0) {
+		CT_INFO(this->tracker,
+		        "Device %d: IMU down set again %" PRIu64
+		        " time(s) in the last second from two sensors agreeing on it, %.1f degrees apart, %.0f degrees "
+		        "from where the IMU had it (camera %zu, %u LEDs).",
+		        device->id, escapes, escape.apart_deg, RAD_TO_DEG(escape.error_rad), this->index,
+		        matched_blobs);
+	}
 }
 
 
@@ -3908,11 +4029,13 @@ Camera::pushPose(CameraSample &camera_sample,
 
 	// The refinement may have slipped to other LEDs, check the pose as it now is.
 	uint32_t rejected = 0;
+	std::optional<GravityEscapeSolve> gravity_escape;
 	if (!fits || depth_loose) {
 		rejected = CT_SOLVE_REJECTED_FIT;
 	} else if (left_out) {
 		rejected = CT_SOLVE_REJECTED_RIG;
-	} else if (!this->poseMatchesGravity(device, camera_sample, Tcv_cam_device, source, score.matched_blobs)) {
+	} else if (!this->poseMatchesGravity(device, camera_sample, Tcv_cam_device, source, score.matched_blobs,
+	                                     &gravity_escape)) {
 		rejected = CT_SOLVE_REJECTED_GRAVITY;
 	} else if (!this->poseMatchesPrior(device, camera_sample, device_state, Tcv_cam_device, source,
 	                                   score.matched_blobs,
@@ -4022,21 +4145,42 @@ Camera::pushPose(CameraSample &camera_sample,
 	}
 
 	// The IMU's down after its gyro clipped, set again from a solve that leaves no doubt, taken while turning slowly.
-	if (Txr_world_device.has_value() &&
-	    debug_get_float_option_constellation_tracker_gravity_clip_tolerance_deg() > 0.0f &&
-	    device->imu_tilt.clipped() &&
+	const bool solve_sure =
+	    Txr_world_device.has_value() &&
 	    score.matched_blobs >=
 	        static_cast<uint32_t>(debug_get_num_option_constellation_tracker_gravity_reanchor_leds()) &&
-	    score.reprojection_error <= 0.25f * 0.25f * static_cast<float>(score.matched_blobs) &&
-	    device->imu_tilt.lastGyro() < 1.0f) {
+	    score.reprojection_error <= 0.25f * 0.25f * static_cast<float>(score.matched_blobs);
+	bool reanchored = false;
+	if (gravity_escape.has_value()) {
+		// Only now: the solve passed every check, one turned away leaves the IMU's down as it was.
+		this->applyGravityEscape(device, camera_sample, gravity_escape.value(), score.matched_blobs);
+		reanchored = true;
+	} else if (solve_sure && debug_get_float_option_constellation_tracker_gravity_clip_tolerance_deg() > 0.0f &&
+	           device->imu_tilt.clipped() && device->imu_tilt.lastGyro() < 1.0f) {
 		xrt_quat inverse;
 		math_quat_invert(&Txr_world_device->orientation, &inverse);
 		const xrt_vec3 world_up = {0.0f, 1.0f, 0.0f};
 		xrt_vec3 up_device;
 		math_quat_rotate_vec3(&inverse, &world_up, &up_device);
 		device->imu_tilt.reanchor(camera_sample.timestamp_ns, up_device);
+		reanchored = true;
 		CT_INFO(this->tracker, "Device %d: IMU down set again from a %u-LED solve after its gyro clipped.", device->id,
 		        score.matched_blobs);
+	}
+
+	// RiftLinux: and a little of the way every time, so that a Touch's drift never builds up (GRAVITY_FOLLOW).
+	if (solve_sure && !reanchored && !device->params.head && tracker->gravity_tolerance_rad > 0.0f &&
+	    debug_get_bool_option_constellation_tracker_gravity_follow() && !device->imu_calibration.active.load() &&
+	    device->imu_tilt.lastGyro() < debug_get_float_option_constellation_tracker_gravity_follow_max_gyro() &&
+	    !device->imu_tilt.restingAt(camera_sample.timestamp_ns, CT_GRAVITY_FOLLOW_REST_NS)) {
+		xrt_quat inverse;
+		math_quat_invert(&Txr_world_device->orientation, &inverse);
+		const xrt_vec3 world_up = {0.0f, 1.0f, 0.0f};
+		xrt_vec3 up_device;
+		math_quat_rotate_vec3(&inverse, &world_up, &up_device);
+		device->imu_tilt.nudge(camera_sample.timestamp_ns, up_device,
+		                       debug_get_float_option_constellation_tracker_gravity_follow_gain());
+		device->gravity_follows_total.fetch_add(1);
 	}
 
 	// A Touch's own filter takes every accepted solve, the fewer its LEDs the less sure (see t_touch_ekf.hpp).
@@ -4810,6 +4954,61 @@ ImuTilt::reanchor(timepoint_ns when_ns, const xrt_vec3 &up_device)
 		entry.up = up_unit;
 	}
 	this->gyro_clipped = false;
+}
+
+void
+ImuTilt::nudge(timepoint_ns when_ns, const xrt_vec3 &up_device, float gain)
+{
+	if (!(gain > 0.0f)) {
+		return;
+	}
+	gain = std::min(gain, 1.0f);
+
+	std::unique_lock<os::Mutex> lock(this->lock);
+	if (!this->have_up) {
+		return;
+	}
+
+	// The estimate at the camera's moment, as gravityAt() has it.
+	xrt_vec3 up_at = this->up;
+	if (when_ns < this->last_ns) {
+		bool found = false;
+		for (size_t i = 1; i <= this->history_count; i++) {
+			const Entry &entry = this->history[(this->history_head + kHistorySize - i) % kHistorySize];
+			if (entry.timestamp_ns <= when_ns) {
+				up_at = entry.up;
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			return;
+		}
+	}
+
+	// The turn that takes it there, a gain fraction of it, done to it from that moment on.
+	const xrt_vec3 target = m_vec3_normalize(up_device);
+	xrt_vec3 axis;
+	math_vec3_cross(&up_at, &target, &axis);
+	const float axis_len = m_vec3_len(axis);
+	const float angle = atan2f(axis_len, m_vec3_dot(up_at, target));
+	if (axis_len < 1e-6f || angle < 1e-5f) {
+		return;
+	}
+	axis = m_vec3_mul_scalar(axis, 1.0f / axis_len);
+	xrt_quat turn;
+	math_quat_from_angle_vector(angle * gain, &axis, &turn);
+
+	math_quat_rotate_vec3(&turn, &this->up, &this->up);
+	this->up = m_vec3_normalize(this->up);
+	for (size_t i = 1; i <= this->history_count; i++) {
+		Entry &entry = this->history[(this->history_head + kHistorySize - i) % kHistorySize];
+		if (entry.timestamp_ns < when_ns) {
+			break;
+		}
+		math_quat_rotate_vec3(&turn, &entry.up, &entry.up);
+		entry.up = m_vec3_normalize(entry.up);
+	}
 }
 
 void

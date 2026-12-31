@@ -1,5 +1,6 @@
 // Copyright 2026, Beyley Cardellio
 // SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
+// SPDX-FileCopyrightText: 2026 asymptoto <asymptoto@asymptoto.de>
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -567,11 +568,43 @@ public: // Methods (t_constellation_tracker.cpp)
 	void
 	collectImuAlign(Device *device, const CameraSample &sample, const xrt_pose &Tcv_cam_device, uint32_t matched_blobs);
 
+	//! What a solve that passed the gravity check only by @ref gravityEscape sets the IMU's down to (RiftLinux).
+	struct GravityEscapeSolve
+	{
+		//! World up in the device frame (OpenXR), as the solve has it.
+		xrt_vec3 up_device;
+		//! How far the other camera's solve was from it, and the IMU.
+		float apart_deg;
+		float error_rad;
+	};
+
+	//! @p out_escape: set when it passed only by @ref gravityEscape, for @ref applyGravityEscape.
 	bool
 	poseMatchesGravity(Device *device,
 	                   const CameraSample &sample,
 	                   const xrt_pose &Tcv_cam_device,
 	                   SolveSource source,
+	                   uint32_t matched_blobs,
+	                   std::optional<GravityEscapeSolve> *out_escape = nullptr);
+
+	/*!
+	 * A solve the gravity check turned away, which another camera's solve of the same moment agrees with on which
+	 * way is down (RiftLinux): then the IMU's down is what drifted. Only says so, the solve may still fail another
+	 * check: @ref applyGravityEscape sets the IMU's down once it passed them all.
+	 */
+	std::optional<GravityEscapeSolve>
+	gravityEscape(Device *device,
+	              const CameraSample &sample,
+	              const xrt_pose &Tcv_cam_device,
+	              const xrt_vec3 &camera_gravity,
+	              float error_rad,
+	              uint32_t matched_blobs);
+
+	//! Sets the IMU's down again from an accepted solve that @ref gravityEscape let through (RiftLinux).
+	void
+	applyGravityEscape(Device *device,
+	                   const CameraSample &sample,
+	                   const GravityEscapeSolve &escape,
 	                   uint32_t matched_blobs);
 
 	//! An IMU calibration's pair from a candidate pose, see Device::imu_calibration (RiftLinux).
@@ -661,6 +694,14 @@ public: // Methods
 	//! Sets world up in the device frame (OpenXR) from a camera pose at @p when_ns and later; ends clipped().
 	void
 	reanchor(timepoint_ns when_ns, const xrt_vec3 &up_device);
+
+	/*!
+	 * Turns the estimate a @p gain fraction of the way towards world up in the device frame (OpenXR) as a camera
+	 * pose at @p when_ns saw it, from then on (RiftLinux): what the accelerometer can't pull back while the device
+	 * keeps moving fast. Leaves clipped() as it was.
+	 */
+	void
+	nudge(timepoint_ns when_ns, const xrt_vec3 &up_device, float gain);
 
 private: // Fields
 	struct Entry
@@ -928,6 +969,21 @@ public: // Fields
 	} imu_align;
 	//! Candidate poses rejected for disagreeing with @ref imu_tilt, for the log, and in total.
 	RateLimitedCount gravity_rejections{};
+	/*!
+	 * RiftLinux: the latest solve the gravity check turned away, kept for a solve from another camera of the same
+	 * moment that agrees with it on which way is down (see Camera::gravityEscape).
+	 */
+	struct GravityEscape
+	{
+		os::Mutex lock;
+		timepoint_ns timestamp_ns{0};
+		uintptr_t camera_key{0};
+		xrt_vec3 up_device{0.0f, 1.0f, 0.0f};
+	} gravity_escape;
+	RateLimitedCount gravity_escapes{};
+	std::atomic<uint64_t> gravity_escapes_total{0};
+	//! RiftLinux: accepted solves that pulled @ref imu_tilt towards their down.
+	std::atomic<uint64_t> gravity_follows_total{0};
 	//! Slow-search solves turned away for fitting their blobs too loosely.
 	std::atomic<uint64_t> rms_rejections_total{0};
 	std::atomic<uint64_t> gravity_rejections_total{0};
