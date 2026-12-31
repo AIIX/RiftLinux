@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Aditya Mehra <aix.m@outlook.com>
+// SPDX-FileCopyrightText: 2026 asymptoto <asymptoto@asymptoto.de>
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -115,6 +116,17 @@ struct ReplayDevice
 	t_touch_app_pose_params app_params{};
 	bool app_why{false};
 	const char *app_why_last{nullptr};
+	//! RiftLinux: how long the app was shown the controller held (frozen), from the queries (--app-hz), counted
+	//! from its first shown pose on: before it, the controller was not found yet.
+	bool ever_shown{false};
+	timepoint_ns held_since_ns{0};
+	timepoint_ns held_total_ns{0};
+	timepoint_ns held_longest_ns{0};
+	timepoint_ns held_longest_at_ns{0};
+	timepoint_ns queries_first_ns{0};
+	timepoint_ns queries_last_ns{0};
+	uint32_t holds_over_1s{0};
+	uint32_t holds_over_3s{0};
 	//! Within that time too, the held pose when the fusion has none (it started over), as the Touch driver does.
 	bool held_when_no_fusion{false};
 
@@ -256,6 +268,28 @@ replay_app_query(ReplayDevice *rd, timepoint_ns when_ns)
 		}
 	} else if (rd->app_why) {
 		rd->app_why_last = nullptr;
+	}
+	if (shown && !rd->ever_shown) {
+		rd->ever_shown = true;
+		rd->queries_first_ns = when_ns;
+	}
+	if (rd->ever_shown) {
+		rd->queries_last_ns = when_ns;
+	}
+	if (!rd->ever_shown) {
+		// Not found yet.
+	} else if (!shown && rd->held_since_ns == 0) {
+		rd->held_since_ns = when_ns;
+	} else if (shown && rd->held_since_ns != 0) {
+		const timepoint_ns held_ns = when_ns - rd->held_since_ns;
+		rd->held_total_ns += held_ns;
+		rd->holds_over_1s += held_ns > static_cast<timepoint_ns>(U_TIME_1S_IN_NS) ? 1 : 0;
+		rd->holds_over_3s += held_ns > 3 * static_cast<timepoint_ns>(U_TIME_1S_IN_NS) ? 1 : 0;
+		if (held_ns > rd->held_longest_ns) {
+			rd->held_longest_ns = held_ns;
+			rd->held_longest_at_ns = rd->held_since_ns;
+		}
+		rd->held_since_ns = 0;
 	}
 	if (shown) {
 		relation = fused;
@@ -1329,8 +1363,27 @@ do_replay(const Options &o)
 	for (auto &device : tracker->devices) {
 		fprintf(stderr,
 		        "Device %d: %" PRIu64 " pose(s) rejected for disagreeing with the IMU on down, %" PRIu64
-		        " for leaving a fresh prior\n",
-		        device->id, device->gravity_rejections_total.load(), device->prior_rejections_total.load());
+		        " for leaving a fresh prior; IMU down followed %" PRIu64
+		        " time(s), set again by two sensors %" PRIu64 "\n",
+		        device->id, device->gravity_rejections_total.load(), device->prior_rejections_total.load(),
+		        device->gravity_follows_total.load(), device->gravity_escapes_total.load());
+	}
+	for (auto &rd : replay_devices) {
+		if (rd->queries_first_ns == 0) {
+			continue;
+		}
+		const double start_s = static_cast<double>(rd->queries_first_ns) / U_TIME_1S_IN_NS;
+		const double longest_at_s =
+		    rd->held_longest_ns > 0 ? static_cast<double>(rd->held_longest_at_ns) / U_TIME_1S_IN_NS - start_s
+		                            : 0.0;
+		fprintf(
+		    stderr,
+		    "Device %d: shown held %.1f s of %.1f s, %u hold(s) over 1 s, %u over 3 s, the longest %.2f s at "
+		    "%.1f s%s\n",
+		    rd->id, static_cast<double>(rd->held_total_ns) / U_TIME_1S_IN_NS,
+		    static_cast<double>(rd->queries_last_ns - rd->queries_first_ns) / U_TIME_1S_IN_NS,
+		    rd->holds_over_1s, rd->holds_over_3s, static_cast<double>(rd->held_longest_ns) / U_TIME_1S_IN_NS,
+		    longest_at_s, rd->held_since_ns != 0 ? " (held at the end)" : "");
 	}
 
 	if (recalibrated) {
